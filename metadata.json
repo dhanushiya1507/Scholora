@@ -1,0 +1,6 @@
+{
+  "name": "Scholora",
+  "description": "Smart Scholarship Management System — Your Dreams, Our Opportunities.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
