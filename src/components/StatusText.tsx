@@ -55,11 +55,11 @@ export function EligibilityStatusText({ status }: { status: EligibilityStatus })
           <span>Eligible</span>
         </span>
       );
-    case 'Potentially Eligible':
+    case 'Needs Verification':
       return (
         <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#8A691E] whitespace-nowrap shrink-0">
           <HelpCircle className="w-3.5 h-3.5 shrink-0" />
-          <span>Potentially Eligible</span>
+          <span>Needs Verification</span>
         </span>
       );
     default:

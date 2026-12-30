@@ -16,16 +16,36 @@ import {
   verifyPassword,
 } from './server/auth.ts';
 import {
+  buildDecisionEmail,
+  getEmailProviderConfig,
+  sendTransactionalEmail,
+} from './server/email.ts';
+import {
   UPLOAD_DIR,
   readDb,
   safeUploadPath,
   toPublicDocument,
+  toPublicVaultDocument,
   toSafeUser,
   writeDb,
 } from './server/store.ts';
-import { evaluateEligibility } from './src/lib/eligibility.ts';
+import {
+  type UploadedDocSignal,
+  evaluateDocumentReadiness,
+  matchDocumentKey,
+} from './src/lib/documents.ts';
+import {
+  evaluateEligibility,
+  getAlternativeRecommendations,
+} from './src/lib/eligibility.ts';
 import {
   type ApplicationStatus,
+  type DeadlineBuckets,
+  type EmailNotificationRecord,
+  type EmailPreferences,
+  type EmailTriggerSource,
+  VAULT_DOCUMENT_TYPES,
+  type VaultDocumentType,
   daysUntilDeadline,
   isValidHttpUrl,
 } from './src/lib/types.ts';
@@ -54,6 +74,97 @@ const ALLOWED_MIME_TYPES = new Set([
 ]);
 
 const ALLOWED_EXTENSIONS = new Set(['.pdf', '.png', '.jpg', '.jpeg', '.webp', '.doc', '.docx']);
+
+const vaultAllowedMimeTypes = new Set(['application/pdf', 'image/jpeg', 'image/png']);
+const vaultAllowedExtensions = new Set(['.pdf', '.jpg', '.jpeg', '.png']);
+const vaultDocTypeSet = new Set<string>(VAULT_DOCUMENT_TYPES);
+
+const vaultUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+      cb(null, UPLOAD_DIR);
+    },
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname).toLowerCase();
+      const safeExt = vaultAllowedExtensions.has(ext) ? ext : '.bin';
+      cb(null, `vault-${crypto.randomUUID()}${safeExt}`);
+    },
+  }),
+  limits: {
+    fileSize: 5 * 1024 * 1024, // 5 MB max
+    files: 1,
+  },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (!vaultAllowedMimeTypes.has(file.mimetype) || !vaultAllowedExtensions.has(ext)) {
+      cb(new Error('Only PDF, JPG, and PNG files are allowed (max 5 MB).'));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
+function verifyMagicBytes(filePath: string, mimeType: string): boolean {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(8);
+    const bytesRead = fs.readSync(fd, buf, 0, 8, 0);
+    if (bytesRead < 3) return false;
+    if (mimeType === 'application/pdf') {
+      // %PDF-
+      return (
+        bytesRead >= 5 &&
+        buf[0] === 0x25 &&
+        buf[1] === 0x50 &&
+        buf[2] === 0x44 &&
+        buf[3] === 0x46 &&
+        buf[4] === 0x2d
+      );
+    }
+    if (mimeType === 'image/jpeg') {
+      // FF D8 FF
+      return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    }
+    if (mimeType === 'image/png') {
+      // 89 50 4E 47 0D 0A 1A 0A
+      return (
+        bytesRead >= 8 &&
+        buf[0] === 0x89 &&
+        buf[1] === 0x50 &&
+        buf[2] === 0x4e &&
+        buf[3] === 0x47 &&
+        buf[4] === 0x0d &&
+        buf[5] === 0x0a &&
+        buf[6] === 0x1a &&
+        buf[7] === 0x0a
+      );
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
+}
+
+function unlinkSafeFile(storedName: string): void {
+  const target = safeUploadPath(storedName);
+  if (target && fs.existsSync(target)) {
+    try {
+      fs.unlinkSync(target);
+    } catch {
+      // Non-fatal cleanup
+    }
+  }
+}
 
 const upload = multer({
   storage: multer.diskStorage({
@@ -758,18 +869,521 @@ app.get('/api/scholarships/:id', (req, res) => {
   res.json({ scholarship });
 });
 
-// ======================== SMART ELIGIBILITY MATCHING ========================
+// ======================== SMART ELIGIBILITY MATCHING & READINESS ========================
+
+function getStudentDocSignals(db: ReturnType<typeof readDb>, userId: string) {
+  const checklistKeys =
+    db.documentChecklists.find((c) => c.userId === userId)?.readyKeys ?? [];
+  const vaultDocs = db.studentDocuments.filter((d) => d.ownerId === userId);
+  const appDocs = db.documents.filter((d) => d.ownerId === userId);
+
+  const uploadedSignals: UploadedDocSignal[] = [
+    ...vaultDocs.map((d) => ({
+      label: d.documentType,
+      verificationStatus: d.verificationStatus,
+    })),
+    ...appDocs.map((d) => ({
+      label: d.label,
+      verificationStatus: 'Pending Verification' as const,
+    })),
+  ];
+
+  const uploadedLabels = Array.from(new Set(uploadedSignals.map((s) => s.label)));
+  return { checklistKeys, uploadedLabels, uploadedSignals };
+}
 
 app.get('/api/student/matches', requireRole('student'), (req: AuthedRequest, res) => {
   const db = readDb();
   const profile = db.studentProfiles.find((p) => p.userId === req.authUser!.id) ?? null;
-  const matches = db.scholarships
-    .map((scholarship) => ({
-      scholarship,
-      eligibility: evaluateEligibility(profile, scholarship),
+  const { checklistKeys, uploadedSignals } = getStudentDocSignals(db, req.authUser!.id);
+
+  const evaluated = db.scholarships.map((scholarship) => ({
+    scholarship,
+    eligibility: evaluateEligibility(profile, scholarship),
+  }));
+
+  const matches = evaluated
+    .map((entry) => ({
+      scholarship: entry.scholarship,
+      eligibility: entry.eligibility,
+      documentReadiness: evaluateDocumentReadiness(
+        entry.scholarship.requiredDocuments,
+        checklistKeys,
+        uploadedSignals
+      ),
+      alternatives:
+        entry.eligibility.status === 'Not Eligible'
+          ? getAlternativeRecommendations(entry.scholarship, evaluated, 3)
+          : [],
     }))
     .sort((a, b) => b.eligibility.sortWeight - a.eligibility.sortWeight);
+
   res.json({ matches });
+});
+
+app.get(
+  '/api/eligibility/check/:scholarshipId',
+  requireRole('student'),
+  (req: AuthedRequest, res) => {
+    const db = readDb();
+    const scholarship = db.scholarships.find((s) => s.id === req.params.scholarshipId);
+    if (!scholarship) {
+      res.status(404).json({ error: 'Scholarship not found.' });
+      return;
+    }
+    const profile = db.studentProfiles.find((p) => p.userId === req.authUser!.id) ?? null;
+    const { checklistKeys, uploadedSignals } = getStudentDocSignals(db, req.authUser!.id);
+
+    const evaluated = db.scholarships.map((s) => ({
+      scholarship: s,
+      eligibility: evaluateEligibility(profile, s),
+    }));
+    const eligibility = evaluateEligibility(profile, scholarship);
+    const documentReadiness = evaluateDocumentReadiness(
+      scholarship.requiredDocuments,
+      checklistKeys,
+      uploadedSignals
+    );
+    const alternatives =
+      eligibility.status === 'Not Eligible'
+        ? getAlternativeRecommendations(scholarship, evaluated, 4)
+        : [];
+
+    res.json({ scholarship, eligibility, documentReadiness, alternatives });
+  }
+);
+
+// ======================== STUDENT DOCUMENT VAULT (SECURE STORAGE) ========================
+
+app.get('/api/student/documents', requireRole('student'), (req: AuthedRequest, res) => {
+  const db = readDb();
+  const docs = db.studentDocuments
+    .filter((d) => d.ownerId === req.authUser!.id)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .map(toPublicVaultDocument);
+  res.json({ documents: docs });
+});
+
+app.post(
+  '/api/student/documents',
+  requireRole('student'),
+  (req: Request, res: Response, next: NextFunction) => {
+    vaultUpload.single('file')(req, res, (err: unknown) => {
+      if (err) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Document upload failed. Only PDF, JPG, and PNG up to 5 MB are allowed.';
+        res.status(400).json({ error: message });
+        return;
+      }
+      next();
+    });
+  },
+  (req: AuthedRequest, res: Response) => {
+    const file = req.file;
+    if (!file) {
+      res.status(400).json({ error: 'Please select a PDF, JPG, or PNG file to upload.' });
+      return;
+    }
+
+    const docTypeRaw =
+      typeof req.body?.documentType === 'string' ? req.body.documentType.trim() : '';
+    if (!vaultDocTypeSet.has(docTypeRaw)) {
+      unlinkSafeFile(file.filename);
+      res.status(400).json({ error: 'Select a valid document type.' });
+      return;
+    }
+    const documentType = docTypeRaw as VaultDocumentType;
+
+    const storedPath = safeUploadPath(file.filename);
+    if (!storedPath || !verifyMagicBytes(storedPath, file.mimetype)) {
+      unlinkSafeFile(file.filename);
+      res.status(400).json({
+        error: 'The file content does not match a valid PDF, JPG, or PNG document.',
+      });
+      return;
+    }
+
+    const db = readDb();
+    const now = new Date().toISOString();
+    const canonicalKey = matchDocumentKey(documentType);
+
+    // If a student uploads the same document type again, replace the prior vault copy cleanly
+    const existingIdx = db.studentDocuments.findIndex(
+      (d) => d.ownerId === req.authUser!.id && d.documentType === documentType
+    );
+
+    const record = {
+      id: existingIdx >= 0 ? db.studentDocuments[existingIdx].id : crypto.randomUUID(),
+      ownerId: req.authUser!.id,
+      documentType,
+      canonicalKey,
+      originalName: path.basename(file.originalname).replace(/["\r\n]/g, '_').slice(0, 200),
+      storedName: path.basename(file.filename),
+      mimeType: file.mimetype,
+      sizeBytes: file.size,
+      uploadStatus: 'Uploaded' as const,
+      // Upload NEVER implies verification — separate review process required
+      verificationStatus: 'Pending Verification' as const,
+      reviewerNotes: '',
+      uploadedAt: existingIdx >= 0 ? db.studentDocuments[existingIdx].uploadedAt : now,
+      updatedAt: now,
+    };
+
+    if (existingIdx >= 0) {
+      const oldStoredName = db.studentDocuments[existingIdx].storedName;
+      db.studentDocuments[existingIdx] = record;
+      writeDb(db);
+      if (oldStoredName !== record.storedName) {
+        unlinkSafeFile(oldStoredName);
+      }
+      res.status(200).json({ document: toPublicVaultDocument(record), replaced: true });
+      return;
+    }
+
+    db.studentDocuments.unshift(record);
+    writeDb(db);
+    res.status(201).json({ document: toPublicVaultDocument(record), replaced: false });
+  }
+);
+
+app.put(
+  '/api/student/documents/:id',
+  requireRole('student'),
+  (req: Request, res: Response, next: NextFunction) => {
+    vaultUpload.single('file')(req, res, (err: unknown) => {
+      if (err) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Replacement upload failed. Only PDF, JPG, and PNG up to 5 MB are allowed.';
+        res.status(400).json({ error: message });
+        return;
+      }
+      next();
+    });
+  },
+  (req: AuthedRequest, res: Response) => {
+    const file = req.file;
+    if (!file) {
+      res.status(400).json({ error: 'Please select a replacement PDF, JPG, or PNG file.' });
+      return;
+    }
+
+    const db = readDb();
+    const doc = db.studentDocuments.find((d) => d.id === req.params.id);
+    if (!doc) {
+      unlinkSafeFile(file.filename);
+      res.status(404).json({ error: 'Document not found.' });
+      return;
+    }
+    if (doc.ownerId !== req.authUser!.id) {
+      unlinkSafeFile(file.filename);
+      res.status(403).json({ error: 'You do not have permission to replace this document.' });
+      return;
+    }
+
+    const storedPath = safeUploadPath(file.filename);
+    if (!storedPath || !verifyMagicBytes(storedPath, file.mimetype)) {
+      unlinkSafeFile(file.filename);
+      res.status(400).json({
+        error: 'The replacement file content does not match a valid PDF, JPG, or PNG document.',
+      });
+      return;
+    }
+
+    const oldStoredName = doc.storedName;
+    const now = new Date().toISOString();
+    doc.originalName = path.basename(file.originalname).replace(/["\r\n]/g, '_').slice(0, 200);
+    doc.storedName = path.basename(file.filename);
+    doc.mimeType = file.mimetype;
+    doc.sizeBytes = file.size;
+    doc.uploadStatus = 'Uploaded';
+    doc.verificationStatus = 'Pending Verification';
+    doc.reviewerNotes = '';
+    doc.updatedAt = now;
+
+    writeDb(db);
+    if (oldStoredName !== doc.storedName) {
+      unlinkSafeFile(oldStoredName);
+    }
+
+    res.json({ document: toPublicVaultDocument(doc) });
+  }
+);
+
+app.delete('/api/student/documents/:id', requireRole('student'), (req: AuthedRequest, res) => {
+  const db = readDb();
+  const idx = db.studentDocuments.findIndex((d) => d.id === req.params.id);
+  if (idx < 0) {
+    res.status(404).json({ error: 'Document not found.' });
+    return;
+  }
+  const doc = db.studentDocuments[idx];
+  if (doc.ownerId !== req.authUser!.id) {
+    res.status(403).json({ error: 'You do not have permission to delete this document.' });
+    return;
+  }
+  db.studentDocuments.splice(idx, 1);
+  writeDb(db);
+  unlinkSafeFile(doc.storedName);
+  res.json({ deleted: true, id: doc.id });
+});
+
+app.get('/api/student/documents/:id/preview', requireAuth, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const doc = db.studentDocuments.find((d) => d.id === req.params.id);
+  if (!doc) {
+    res.status(404).json({ error: 'Document not found.' });
+    return;
+  }
+  const user = req.authUser!;
+  if (user.role !== 'admin' && doc.ownerId !== user.id) {
+    res.status(403).json({ error: 'You do not have permission to preview this document.' });
+    return;
+  }
+  const filePath = safeUploadPath(doc.storedName);
+  if (!filePath || !fs.existsSync(filePath)) {
+    res.status(404).json({ error: 'Stored document file is unavailable.' });
+    return;
+  }
+  const safeName = doc.originalName.replace(/["\r\n]/g, '_');
+  const safeMime = vaultAllowedMimeTypes.has(doc.mimeType)
+    ? doc.mimeType
+    : 'application/octet-stream';
+  res.setHeader('Content-Type', safeMime);
+  res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.sendFile(filePath);
+});
+
+app.get('/api/student/documents/:id/download', requireAuth, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const doc = db.studentDocuments.find((d) => d.id === req.params.id);
+  if (!doc) {
+    res.status(404).json({ error: 'Document not found.' });
+    return;
+  }
+  const user = req.authUser!;
+  if (user.role !== 'admin' && doc.ownerId !== user.id) {
+    res.status(403).json({ error: 'You do not have permission to download this document.' });
+    return;
+  }
+  const filePath = safeUploadPath(doc.storedName);
+  if (!filePath || !fs.existsSync(filePath)) {
+    res.status(404).json({ error: 'Stored document file is unavailable.' });
+    return;
+  }
+  const safeName = doc.originalName.replace(/["\r\n]/g, '_');
+  const safeMime = vaultAllowedMimeTypes.has(doc.mimeType)
+    ? doc.mimeType
+    : 'application/octet-stream';
+  res.setHeader('Content-Type', safeMime);
+  res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.sendFile(filePath);
+});
+
+// ======================== DOCUMENT READINESS CHECKLIST ========================
+
+app.get('/api/student/documents-checklist', requireRole('student'), (req: AuthedRequest, res) => {
+  const db = readDb();
+  const { checklistKeys, uploadedLabels } = getStudentDocSignals(db, req.authUser!.id);
+  const record = db.documentChecklists.find((c) => c.userId === req.authUser!.id);
+  res.json({
+    readyKeys: checklistKeys,
+    uploadedLabels,
+    updatedAt: record?.updatedAt || null,
+  });
+});
+
+app.put('/api/student/documents-checklist', requireRole('student'), (req: AuthedRequest, res) => {
+  const parsed = z
+    .object({
+      readyKeys: z.array(z.string().trim().min(1).max(120)).max(100),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid document checklist format.' });
+    return;
+  }
+  const uniqueKeys = Array.from(new Set(parsed.data.readyKeys));
+  const db = readDb();
+  const now = new Date().toISOString();
+  const idx = db.documentChecklists.findIndex((c) => c.userId === req.authUser!.id);
+  const updated = { userId: req.authUser!.id, readyKeys: uniqueKeys, updatedAt: now };
+  if (idx >= 0) {
+    db.documentChecklists[idx] = updated;
+  } else {
+    db.documentChecklists.push(updated);
+  }
+  writeDb(db);
+  res.json({ readyKeys: uniqueKeys, updatedAt: now });
+});
+
+// ======================== SCHOLARSHIP COMPARISON ========================
+
+app.get('/api/student/compare/eligible', requireRole('student'), (req: AuthedRequest, res) => {
+  const db = readDb();
+  const profile = db.studentProfiles.find((p) => p.userId === req.authUser!.id) ?? null;
+  const { checklistKeys, uploadedSignals } = getStudentDocSignals(db, req.authUser!.id);
+
+  const eligibleMatches = db.scholarships
+    .map((scholarship) => {
+      const eligibility = evaluateEligibility(profile, scholarship);
+      return {
+        scholarship,
+        eligibility,
+        documentReadiness: evaluateDocumentReadiness(
+          scholarship.requiredDocuments,
+          checklistKeys,
+          uploadedSignals
+        ),
+        alternatives: [],
+      };
+    })
+    .filter((entry) => entry.eligibility.status === 'Eligible')
+    .sort((a, b) => b.eligibility.matchScore - a.eligibility.matchScore || b.scholarship.amount - a.scholarship.amount);
+
+  const record = db.comparisonLists.find((c) => c.userId === req.authUser!.id);
+  const eligibleIdSet = new Set(eligibleMatches.map((m) => m.scholarship.id));
+  const validIds = (record?.scholarshipIds ?? []).filter((id) =>
+    db.scholarships.some((s) => s.id === id)
+  );
+  const savedEligibleIds = validIds.filter((id) => eligibleIdSet.has(id));
+
+  res.json({
+    eligibleScholarships: eligibleMatches,
+    scholarshipIds: validIds,
+    savedEligibleIds,
+    savedAt: record?.updatedAt || null,
+  });
+});
+
+app.get('/api/student/compare', requireRole('student'), (req: AuthedRequest, res) => {
+  const db = readDb();
+  const record = db.comparisonLists.find((c) => c.userId === req.authUser!.id);
+  const validIds = (record?.scholarshipIds ?? []).filter((id) =>
+    db.scholarships.some((s) => s.id === id)
+  );
+  res.json({ scholarshipIds: validIds, savedAt: record?.updatedAt || null });
+});
+
+app.put('/api/student/compare', requireRole('student'), (req: AuthedRequest, res) => {
+  const parsed = z
+    .object({
+      scholarshipIds: z.array(z.string().trim().min(1).max(80)).max(4),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'You can compare up to 4 scholarships at a time.' });
+    return;
+  }
+  const db = readDb();
+  const validIds = Array.from(new Set(parsed.data.scholarshipIds)).filter((id) =>
+    db.scholarships.some((s) => s.id === id)
+  );
+  const now = new Date().toISOString();
+  const idx = db.comparisonLists.findIndex((c) => c.userId === req.authUser!.id);
+  const updated = { userId: req.authUser!.id, scholarshipIds: validIds, updatedAt: now };
+  if (idx >= 0) {
+    db.comparisonLists[idx] = updated;
+  } else {
+    db.comparisonLists.push(updated);
+  }
+  writeDb(db);
+  res.json({ scholarshipIds: validIds, savedAt: now });
+});
+
+// ======================== DEADLINE TRACKER ========================
+
+app.get('/api/deadlines', requireRole('student'), (req: AuthedRequest, res) => {
+  const db = readDb();
+  const savedSet = new Set(
+    db.savedScholarships
+      .filter((s) => s.userId === req.authUser!.id)
+      .map((s) => s.scholarshipId)
+  );
+  const appliedSet = new Set(
+    db.applications
+      .filter((a) => a.studentId === req.authUser!.id)
+      .map((a) => a.scholarshipId)
+  );
+
+  const buckets: DeadlineBuckets = {
+    upcoming: [],
+    unannounced: [],
+    expired: [],
+    savedReminders: [],
+  };
+
+  for (const sch of db.scholarships) {
+    const isSaved = savedSet.has(sch.id);
+    const hasApplied = appliedSet.has(sch.id);
+    const hasDate = Boolean(sch.deadline && /^\d{4}-\d{2}-\d{2}$/.test(sch.deadline));
+    const daysLeft = hasDate ? daysUntilDeadline(sch.deadline) : null;
+
+    if (sch.applicationStatus === 'Closed' || (daysLeft !== null && daysLeft < 0)) {
+      buckets.expired.push({
+        scholarship: sch,
+        daysAgo: daysLeft !== null ? Math.abs(daysLeft) : null,
+        isSaved,
+        hasApplied,
+      });
+      if (isSaved) {
+        buckets.savedReminders.push({
+          scholarship: sch,
+          daysLeft,
+          urgency: 'closed',
+          message: hasApplied
+            ? 'Application closed — track your review status in My Applications.'
+            : 'This saved scholarship cycle is closed. Watch the official portal for next cycle.',
+          hasApplied,
+        });
+      }
+    } else if (hasDate && daysLeft !== null && daysLeft >= 0) {
+      buckets.upcoming.push({ scholarship: sch, daysLeft, isSaved, hasApplied });
+      if (isSaved) {
+        buckets.savedReminders.push({
+          scholarship: sch,
+          daysLeft,
+          urgency: daysLeft <= 14 ? 'urgent' : 'upcoming',
+          message: hasApplied
+            ? `Saved & tracked — official deadline in ${daysLeft} day${daysLeft === 1 ? '' : 's'}.`
+            : daysLeft === 0
+              ? 'Closes today! Submit on the official portal immediately.'
+              : `Deadline in ${daysLeft} day${daysLeft === 1 ? '' : 's'} — prepare documents and apply on the official portal.`,
+          hasApplied,
+        });
+      }
+    } else {
+      buckets.unannounced.push({ scholarship: sch, isSaved, hasApplied });
+      if (isSaved) {
+        buckets.savedReminders.push({
+          scholarship: sch,
+          daysLeft: null,
+          urgency: 'check_portal',
+          message: 'Official cycle deadline is marked "Not announced" — check the official portal periodically.',
+          hasApplied,
+        });
+      }
+    }
+  }
+
+  buckets.upcoming.sort((a, b) => a.daysLeft - b.daysLeft);
+  buckets.unannounced.sort((a, b) => a.scholarship.title.localeCompare(b.scholarship.title));
+  buckets.expired.sort((a, b) => (a.daysAgo ?? 9999) - (b.daysAgo ?? 9999));
+  const urgencyOrder = { urgent: 0, upcoming: 1, check_portal: 2, closed: 3 };
+  buckets.savedReminders.sort(
+    (a, b) =>
+      urgencyOrder[a.urgency] - urgencyOrder[b.urgency] ||
+      (a.daysLeft ?? 9999) - (b.daysLeft ?? 9999)
+  );
+
+  res.json(buckets);
 });
 
 // ======================== SAVED SCHOLARSHIPS ========================
@@ -1079,8 +1693,63 @@ app.get('/api/admin/students', requireRole('admin'), (_req, res) => {
       ...toSafeUser(u),
       profile: db.studentProfiles.find((p) => p.userId === u.id) ?? null,
       applicationCount: db.applications.filter((a) => a.studentId === u.id).length,
+      vaultDocumentCount: db.studentDocuments.filter((d) => d.ownerId === u.id).length,
     }));
   res.json({ students });
+});
+
+app.get('/api/admin/students/:studentId/documents', requireRole('admin'), (req, res) => {
+  const db = readDb();
+  const student = db.users.find((u) => u.id === req.params.studentId && u.role === 'student');
+  if (!student) {
+    res.status(404).json({ error: 'Student not found.' });
+    return;
+  }
+  const docs = db.studentDocuments
+    .filter((d) => d.ownerId === student.id)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .map(toPublicVaultDocument);
+  res.json({ student: toSafeUser(student), documents: docs });
+});
+
+app.patch('/api/admin/student-documents/:id/verification', requireRole('admin'), (req, res) => {
+  const parsed = z
+    .object({
+      verificationStatus: z.enum(['Pending Verification', 'Verified', 'Rejected']),
+      reviewerNotes: z.string().trim().max(500).default(''),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid verification status.' });
+    return;
+  }
+
+  const db = readDb();
+  const doc = db.studentDocuments.find((d) => d.id === req.params.id);
+  if (!doc) {
+    res.status(404).json({ error: 'Document not found.' });
+    return;
+  }
+
+  doc.verificationStatus = parsed.data.verificationStatus;
+  doc.reviewerNotes = parsed.data.reviewerNotes;
+  doc.updatedAt = new Date().toISOString();
+
+  db.notifications.unshift({
+    id: crypto.randomUUID(),
+    userId: doc.ownerId,
+    type: 'system',
+    title: `Document ${parsed.data.verificationStatus}: ${doc.documentType}`,
+    message: `Your uploaded ${doc.documentType} (${doc.originalName}) is now marked as ${parsed.data.verificationStatus}.${
+      parsed.data.reviewerNotes ? ` Note: ${parsed.data.reviewerNotes}` : ''
+    }`,
+    relatedId: doc.id,
+    isRead: false,
+    createdAt: doc.updatedAt,
+  });
+
+  writeDb(db);
+  res.json({ document: toPublicVaultDocument(doc) });
 });
 
 app.get('/api/admin/applications', requireRole('admin'), (_req, res) => {
@@ -1105,7 +1774,334 @@ app.get('/api/admin/applications', requireRole('admin'), (_req, res) => {
   res.json({ applications });
 });
 
-app.patch('/api/admin/applications/:id/status', requireRole('admin'), (req, res) => {
+function getOrDefaultEmailPrefs(
+  db: ReturnType<typeof readDb>,
+  userId: string
+): EmailPreferences {
+  const existing = db.emailPreferences.find((p) => p.userId === userId);
+  if (existing) return existing;
+  return {
+    userId,
+    statusDecisionEmails: true,
+    deadlineReminders: true,
+    newScholarshipAlerts: false,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function getSafeEmailProviderStatus() {
+  const cfg = getEmailProviderConfig();
+  // Never expose API keys or private credentials to the frontend
+  return {
+    configured: cfg.configured,
+    provider: cfg.provider,
+  };
+}
+
+async function dispatchDecisionEmail(opts: {
+  applicationId: string;
+  decisionStatus: 'Approved' | 'Rejected';
+  triggerSource: EmailTriggerSource;
+  statusDateIso: string;
+}): Promise<{
+  outcome: 'sent' | 'failed' | 'skipped_duplicate' | 'skipped_preference';
+  record: EmailNotificationRecord | null;
+}> {
+  const db = readDb();
+  const application = db.applications.find((a) => a.id === opts.applicationId);
+  if (!application) {
+    return { outcome: 'skipped_duplicate', record: null };
+  }
+
+  // Prevent duplicate emails for the same application & decision status
+  const alreadySent = db.emailNotifications.find(
+    (e) =>
+      e.applicationId === opts.applicationId &&
+      e.decisionStatus === opts.decisionStatus &&
+      e.deliveryStatus === 'Sent'
+  );
+  if (alreadySent) {
+    return { outcome: 'skipped_duplicate', record: alreadySent };
+  }
+
+  const student = db.users.find((u) => u.id === application.studentId);
+  const scholarship = db.scholarships.find((s) => s.id === application.scholarshipId);
+  if (!student || !scholarship) {
+    return { outcome: 'skipped_duplicate', record: null };
+  }
+
+  const prefs = getOrDefaultEmailPrefs(db, student.id);
+  const now = new Date().toISOString();
+
+  if (!prefs.statusDecisionEmails) {
+    const skipped: EmailNotificationRecord = {
+      id: crypto.randomUUID(),
+      userId: student.id,
+      applicationId: application.id,
+      scholarshipId: scholarship.id,
+      scholarshipName: scholarship.title,
+      recipientEmail: student.email,
+      studentName: student.fullName,
+      decisionStatus: opts.decisionStatus,
+      triggerSource: opts.triggerSource,
+      provider: getEmailProviderConfig().provider,
+      providerMessageId: null,
+      deliveryStatus: 'Skipped',
+      errorMessage: 'Skipped because status decision emails are disabled in notification preferences.',
+      retryCount: 0,
+      sentAt: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    db.emailNotifications.unshift(skipped);
+    writeDb(db);
+    return { outcome: 'skipped_preference', record: skipped };
+  }
+
+  const emailContent = buildDecisionEmail({
+    studentName: student.fullName,
+    scholarshipName: scholarship.title,
+    decisionStatus: opts.decisionStatus,
+    statusDateIso: opts.statusDateIso,
+    officialPortalUrl: scholarship.officialUrl,
+    triggerSource: opts.triggerSource,
+  });
+
+  const result = await sendTransactionalEmail({
+    to: student.email,
+    subject: emailContent.subject,
+    html: emailContent.html,
+    text: emailContent.text,
+  });
+
+  const record: EmailNotificationRecord = {
+    id: crypto.randomUUID(),
+    userId: student.id,
+    applicationId: application.id,
+    scholarshipId: scholarship.id,
+    scholarshipName: scholarship.title,
+    recipientEmail: student.email,
+    studentName: student.fullName,
+    decisionStatus: opts.decisionStatus,
+    triggerSource: opts.triggerSource,
+    provider: result.provider,
+    providerMessageId: result.messageId,
+    deliveryStatus: result.ok ? 'Sent' : 'Failed',
+    errorMessage: result.error || '',
+    retryCount: 0,
+    sentAt: result.ok ? new Date().toISOString() : null,
+    createdAt: now,
+    updatedAt: new Date().toISOString(),
+  };
+
+  db.emailNotifications.unshift(record);
+  writeDb(db);
+  return { outcome: result.ok ? 'sent' : 'failed', record };
+}
+
+async function retryEmailRecord(recordId: string, requesterId: string, isAdmin: boolean) {
+  const db = readDb();
+  const record = db.emailNotifications.find((e) => e.id === recordId);
+  if (!record) {
+    return { status: 404 as const, error: 'Email notification record not found.' };
+  }
+  if (!isAdmin && record.userId !== requesterId) {
+    return { status: 403 as const, error: 'You do not have permission to retry this email.' };
+  }
+  if (record.deliveryStatus === 'Sent') {
+    return { status: 409 as const, error: 'This email has already been delivered.' };
+  }
+  if (record.deliveryStatus === 'Skipped') {
+    return {
+      status: 400 as const,
+      error: 'Skipped emails cannot be retried unless preferences are enabled and a new decision occurs.',
+    };
+  }
+
+  const scholarship = db.scholarships.find((s) => s.id === record.scholarshipId);
+  const student = db.users.find((u) => u.id === record.userId);
+  const targetEmail = student?.email || record.recipientEmail;
+  const studentName = student?.fullName || record.studentName;
+
+  const emailContent = buildDecisionEmail({
+    studentName,
+    scholarshipName: scholarship?.title || record.scholarshipName,
+    decisionStatus: record.decisionStatus,
+    statusDateIso: record.createdAt,
+    officialPortalUrl: scholarship?.officialUrl || '',
+    triggerSource: record.triggerSource,
+  });
+
+  const result = await sendTransactionalEmail({
+    to: targetEmail,
+    subject: emailContent.subject,
+    html: emailContent.html,
+    text: emailContent.text,
+  });
+
+  record.recipientEmail = targetEmail;
+  record.provider = result.provider;
+  record.providerMessageId = result.messageId;
+  record.deliveryStatus = result.ok ? 'Sent' : 'Failed';
+  record.errorMessage = result.error || '';
+  record.retryCount += 1;
+  record.sentAt = result.ok ? new Date().toISOString() : null;
+  record.updatedAt = new Date().toISOString();
+  writeDb(db);
+
+  return { status: 200 as const, record };
+}
+
+// Student updates their own tracked application status based on the official scholarship portal
+app.patch(
+  '/api/applications/:id/official-status',
+  requireRole('student'),
+  async (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        status: z.enum(['Submitted', 'Under Review', 'Approved', 'Rejected']),
+        confirmedFromOfficialPortal: z.literal(true),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Confirm that this status update comes directly from the official scholarship portal.',
+      });
+      return;
+    }
+
+    const db = readDb();
+    const application = db.applications.find(
+      (a) => a.id === req.params.id && a.studentId === req.authUser!.id
+    );
+    if (!application) {
+      res.status(404).json({ error: 'Application not found.' });
+      return;
+    }
+
+    const previousStatus = application.status;
+    const now = new Date().toISOString();
+    application.status = parsed.data.status;
+    application.updatedAt = now;
+
+    const sch = db.scholarships.find((s) => s.id === application.scholarshipId);
+    let emailOutcome: string = 'not_triggered';
+    let emailRecord: EmailNotificationRecord | null = null;
+
+    if (previousStatus !== parsed.data.status) {
+      db.notifications.unshift({
+        id: crypto.randomUUID(),
+        userId: application.studentId,
+        type: 'application_status',
+        title: `Application ${parsed.data.status} (Official Portal)`,
+        message: `You updated ${sch?.title || 'your scholarship application'} to ${parsed.data.status} based on the official scholarship portal.`,
+        relatedId: application.id,
+        isRead: false,
+        createdAt: now,
+      });
+      writeDb(db);
+
+      if (parsed.data.status === 'Approved' || parsed.data.status === 'Rejected') {
+        const dispatch = await dispatchDecisionEmail({
+          applicationId: application.id,
+          decisionStatus: parsed.data.status,
+          triggerSource: 'student_official_portal',
+          statusDateIso: now,
+        });
+        emailOutcome = dispatch.outcome;
+        emailRecord = dispatch.record;
+      }
+    } else {
+      writeDb(db);
+      emailOutcome = 'skipped_unchanged';
+    }
+
+    res.json({ application, emailOutcome, emailRecord });
+  }
+);
+
+// Student Email Notification History & Preferences
+app.get('/api/student/email-notifications', requireRole('student'), (req: AuthedRequest, res) => {
+  const db = readDb();
+  const history = db.emailNotifications
+    .filter((e) => e.userId === req.authUser!.id)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  res.json({
+    emailNotifications: history,
+    providerStatus: getSafeEmailProviderStatus(),
+  });
+});
+
+app.post(
+  '/api/student/email-notifications/:id/retry',
+  requireRole('student'),
+  async (req: AuthedRequest, res) => {
+    const out = await retryEmailRecord(req.params.id, req.authUser!.id, false);
+    if (out.status !== 200) {
+      res.status(out.status).json({ error: out.error });
+      return;
+    }
+    res.json({ emailNotification: out.record });
+  }
+);
+
+app.get('/api/student/email-preferences', requireRole('student'), (req: AuthedRequest, res) => {
+  const db = readDb();
+  res.json({ preferences: getOrDefaultEmailPrefs(db, req.authUser!.id) });
+});
+
+app.put('/api/student/email-preferences', requireRole('student'), (req: AuthedRequest, res) => {
+  const parsed = z
+    .object({
+      statusDecisionEmails: z.boolean(),
+      deadlineReminders: z.boolean(),
+      newScholarshipAlerts: z.boolean(),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid notification preferences.' });
+    return;
+  }
+
+  const db = readDb();
+  const now = new Date().toISOString();
+  const updated: EmailPreferences = {
+    userId: req.authUser!.id,
+    ...parsed.data,
+    updatedAt: now,
+  };
+  const idx = db.emailPreferences.findIndex((p) => p.userId === req.authUser!.id);
+  if (idx >= 0) {
+    db.emailPreferences[idx] = updated;
+  } else {
+    db.emailPreferences.push(updated);
+  }
+  writeDb(db);
+  res.json({ preferences: updated });
+});
+
+// Admin Email Delivery Log & Retry
+app.get('/api/admin/email-notifications', requireRole('admin'), (_req, res) => {
+  const db = readDb();
+  const history = [...db.emailNotifications].sort((a, b) =>
+    b.updatedAt.localeCompare(a.updatedAt)
+  );
+  res.json({
+    emailNotifications: history,
+    providerStatus: getSafeEmailProviderStatus(),
+  });
+});
+
+app.post('/api/admin/email-notifications/:id/retry', requireRole('admin'), async (req, res) => {
+  const out = await retryEmailRecord(req.params.id, '', true);
+  if (out.status !== 200) {
+    res.status(out.status).json({ error: out.error });
+    return;
+  }
+  res.json({ emailNotification: out.record });
+});
+
+app.patch('/api/admin/applications/:id/status', requireRole('admin'), async (req, res) => {
   const parsed = z
     .object({
       status: z.enum(['Submitted', 'Under Review', 'Approved', 'Rejected']),
@@ -1125,9 +2121,11 @@ app.patch('/api/admin/applications/:id/status', requireRole('admin'), (req, res)
     return;
   }
 
+  const previousStatus = application.status;
+  const now = new Date().toISOString();
   application.status = parsed.data.status;
   application.reviewerNotes = parsed.data.reviewerNotes;
-  application.updatedAt = new Date().toISOString();
+  application.updatedAt = now;
 
   const sch = db.scholarships.find((s) => s.id === application.scholarshipId);
   db.notifications.unshift({
@@ -1140,11 +2138,27 @@ app.patch('/api/admin/applications/:id/status', requireRole('admin'), (req, res)
     }`,
     relatedId: application.id,
     isRead: false,
-    createdAt: new Date().toISOString(),
+    createdAt: now,
   });
   writeDb(db);
 
-  res.json({ application });
+  // Automated email ONLY on confirmed status change to Approved or Rejected (never duplicates)
+  let emailOutcome: string = 'not_triggered';
+  let emailRecord: EmailNotificationRecord | null = null;
+  if (previousStatus === parsed.data.status) {
+    emailOutcome = 'skipped_unchanged';
+  } else if (parsed.data.status === 'Approved' || parsed.data.status === 'Rejected') {
+    const dispatch = await dispatchDecisionEmail({
+      applicationId: application.id,
+      decisionStatus: parsed.data.status,
+      triggerSource: 'admin_authorized',
+      statusDateIso: now,
+    });
+    emailOutcome = dispatch.outcome;
+    emailRecord = dispatch.record;
+  }
+
+  res.json({ application, emailOutcome, emailRecord });
 });
 
 app.post('/api/admin/scholarships', requireRole('admin'), (req: AuthedRequest, res) => {
@@ -1172,7 +2186,9 @@ app.post('/api/admin/scholarships', requireRole('admin'), (req: AuthedRequest, r
       userId: student.id,
       type: 'new_scholarship',
       title: 'New scholarship added',
-      message: `${scholarship.title} by ${scholarship.provider} is now open until ${scholarship.deadline}.`,
+      message: scholarship.deadline
+        ? `${scholarship.title} by ${scholarship.provider} is listed with deadline ${scholarship.deadline}.`
+        : `${scholarship.title} by ${scholarship.provider} has been added. Check the official portal for cycle dates.`,
       relatedId: scholarship.id,
       isRead: false,
       createdAt: now,

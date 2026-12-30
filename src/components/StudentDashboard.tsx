@@ -1,14 +1,17 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import {
-  AlertCircle,
   BadgeCheck,
   Bell,
   Bookmark,
-  CheckCircle2,
+  CalendarClock,
   Compass,
   Download,
   ExternalLink,
+  FileCheck2,
   FileText,
+  FolderOpen,
+  GitCompare,
   Home,
   LayoutDashboard,
   LogOut,
@@ -20,12 +23,19 @@ import { api } from '../lib/api.ts';
 import type {
   AppNotification,
   ApplicationRecord,
+  ApplicationStatus,
+  DeadlineBuckets,
   EligibilityResult,
   EligibilityStatus,
+  EmailNotificationRecord,
+  EmailPreferences,
   InstitutionType,
   SafeUser,
   Scholarship,
+  ScholarshipDocumentReadiness,
+  StudentMatchEntry,
   StudentProfile,
+  StudentVaultDocument,
 } from '../lib/types.ts';
 import {
   CATEGORIES,
@@ -41,17 +51,41 @@ import {
   isValidHttpUrl,
 } from '../lib/types.ts';
 import { BrandMark } from './BrandMark.tsx';
+import { DashboardCharts } from './DashboardCharts.tsx';
+import { DeadlineTracker } from './DeadlineTracker.tsx';
+import { DocumentReadiness } from './DocumentReadiness.tsx';
+import { EligibilityResultView } from './EligibilityResultView.tsx';
+import { EmailDeliveryHistory, EmailPreferencesCard } from './EmailNotificationsPanel.tsx';
+import { MyDocuments } from './MyDocuments.tsx';
+import { ScholarshipCompare } from './ScholarshipCompare.tsx';
+import { ScholarshipDetailPage } from './ScholarshipDetailPage.tsx';
 import { ScholarshipExplorer } from './ScholarshipExplorer.tsx';
 import { ApplicationStatusText, EligibilityStatusText } from './StatusText.tsx';
+import { Button } from './ui/button.tsx';
+import { Card } from './ui/card.tsx';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from './ui/dialog.tsx';
+import { Progress } from './ui/progress.tsx';
+import { Skeleton } from './ui/skeleton.tsx';
 
 type StudentSection =
   | 'overview'
   | 'matches'
   | 'explorer'
+  | 'compare'
+  | 'vault'
+  | 'documents'
+  | 'deadlines'
   | 'saved'
   | 'applications'
   | 'profile'
-  | 'notifications';
+  | 'notifications'
+  | 'detail';
 
 interface StudentDashboardProps {
   user: SafeUser;
@@ -68,6 +102,7 @@ interface StudentDashboardProps {
   onApply: (scholarship: Scholarship) => void;
   onMarkRead: (id: string) => void;
   onMarkAllRead: () => void;
+  onApplicationsChanged?: () => Promise<void>;
   onGoHome: () => void;
   onLogout: () => void;
 }
@@ -82,28 +117,69 @@ export function StudentDashboard({
   notifications,
   refreshKey,
   onProfileUpdated,
-  onViewDetails,
   onToggleSave,
   onApply,
   onMarkRead,
   onMarkAllRead,
+  onApplicationsChanged,
   onGoHome,
   onLogout,
 }: StudentDashboardProps) {
   const [section, setSection] = useState<StudentSection>(initialSection);
+  const [previousSection, setPreviousSection] = useState<StudentSection>('overview');
+  const [detailScholarshipId, setDetailScholarshipId] = useState<string | null>(null);
+  const [matchInitialFilter, setMatchInitialFilter] = useState<EligibilityStatus | 'All'>('All');
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   useEffect(() => {
     setSection(initialSection);
   }, [initialSection]);
 
-  const [matches, setMatches] = useState<
-    Array<{ scholarship: Scholarship; eligibility: EligibilityResult }>
-  >([]);
+  const [matches, setMatches] = useState<StudentMatchEntry[]>([]);
   const [matchesLoading, setMatchesLoading] = useState(true);
   const [matchesError, setMatchesError] = useState('');
-  const [matchFilter, setMatchFilter] = useState<EligibilityStatus | 'All'>('Eligible');
+
+  // My Documents Vault state
+  const [vaultDocs, setVaultDocs] = useState<StudentVaultDocument[]>([]);
+  const [vaultLoading, setVaultLoading] = useState(true);
+  const [vaultError, setVaultError] = useState('');
+
+  // Document Readiness Checklist state
+  const [readyDocKeys, setReadyDocKeys] = useState<string[]>([]);
+  const [uploadedDocLabels, setUploadedDocLabels] = useState<string[]>([]);
+  const [checklistSaving, setChecklistSaving] = useState(false);
+
+  // Comparison state (max 4)
+  const [compareIds, setCompareIds] = useState<string[]>([]);
+  const [compareNotice, setCompareNotice] = useState('');
+
+  // Deadline Tracker state
+  const [deadlines, setDeadlines] = useState<DeadlineBuckets | null>(null);
+  const [deadlinesLoading, setDeadlinesLoading] = useState(true);
+  const [deadlinesError, setDeadlinesError] = useState('');
+
   const [downloadError, setDownloadError] = useState('');
+
+  // Automated Email Notifications & Preferences state
+  const [emailHistory, setEmailHistory] = useState<EmailNotificationRecord[]>([]);
+  const [emailProviderStatus, setEmailProviderStatus] = useState<{
+    configured: boolean;
+    provider: 'resend' | 'sendgrid' | 'unconfigured';
+  } | null>(null);
+  const [emailHistoryLoading, setEmailHistoryLoading] = useState(true);
+  const [emailPrefs, setEmailPrefs] = useState<EmailPreferences | null>(null);
+  const [emailPrefsSaving, setEmailPrefsSaving] = useState(false);
+
+  // Official Portal status update modal state
+  const [statusModalApp, setStatusModalApp] = useState<ApplicationRecord | null>(null);
+  const [officialStatusChoice, setOfficialStatusChoice] = useState<ApplicationStatus>('Submitted');
+  const [officialPortalConfirmed, setOfficialPortalConfirmed] = useState(false);
+  const [officialStatusSaving, setOfficialStatusSaving] = useState(false);
+  const [officialStatusError, setOfficialStatusError] = useState('');
+  const [applicationFeedback, setApplicationFeedback] = useState<{
+    type: 'ok' | 'err';
+    text: string;
+  } | null>(null);
 
   // Editable profile state
   const [formFullName, setFormFullName] = useState(user.fullName);
@@ -159,39 +235,220 @@ export function StudentDashboard({
     setFormInstType(profile?.institutionType || '');
   }, [user, profile]);
 
-  useEffect(() => {
-    let active = true;
+  const loadMatches = useCallback(async () => {
     setMatchesLoading(true);
     setMatchesError('');
+    try {
+      const res = await api.getMatches();
+      setMatches(res.matches);
+    } catch (err) {
+      setMatchesError(
+        err instanceof Error ? err.message : 'Unable to compute eligibility matches.'
+      );
+    } finally {
+      setMatchesLoading(false);
+    }
+  }, []);
+
+  const loadDeadlines = useCallback(async () => {
+    setDeadlinesLoading(true);
+    setDeadlinesError('');
+    try {
+      const res = await api.getDeadlines();
+      setDeadlines(res);
+    } catch (err) {
+      setDeadlinesError(
+        err instanceof Error ? err.message : 'Unable to load deadline tracker.'
+      );
+    } finally {
+      setDeadlinesLoading(false);
+    }
+  }, []);
+
+  const loadVaultDocuments = useCallback(async () => {
+    setVaultLoading(true);
+    setVaultError('');
+    try {
+      const res = await api.getVaultDocuments();
+      setVaultDocs(res.documents);
+    } catch (err) {
+      setVaultError(
+        err instanceof Error ? err.message : 'Unable to load your uploaded documents.'
+      );
+    } finally {
+      setVaultLoading(false);
+    }
+  }, []);
+
+  const loadChecklist = useCallback(async () => {
+    try {
+      const res = await api.getDocumentsChecklist();
+      setReadyDocKeys(res.readyKeys);
+      setUploadedDocLabels(res.uploadedLabels);
+    } catch {
+      // Non-blocking
+    }
+  }, []);
+
+  const loadEmailHistory = useCallback(async () => {
+    setEmailHistoryLoading(true);
+    try {
+      const [historyRes, prefsRes] = await Promise.all([
+        api.getStudentEmailNotifications(),
+        api.getEmailPreferences(),
+      ]);
+      setEmailHistory(historyRes.emailNotifications);
+      setEmailProviderStatus(historyRes.providerStatus);
+      setEmailPrefs(prefsRes.preferences);
+    } catch {
+      // Non-blocking; surfaced inside Notifications view if needed
+    } finally {
+      setEmailHistoryLoading(false);
+    }
+  }, []);
+
+  const handleVaultDocumentsChanged = useCallback(async () => {
+    await Promise.all([loadVaultDocuments(), loadChecklist(), loadMatches()]);
+  }, [loadVaultDocuments, loadChecklist, loadMatches]);
+
+  useEffect(() => {
+    void loadEmailHistory();
+  }, [refreshKey, loadEmailHistory]);
+
+  const formatEmailOutcome = (outcome: string, status: ApplicationStatus) => {
+    if (status !== 'Approved' && status !== 'Rejected') {
+      return `Application status updated to "${status}".`;
+    }
+    switch (outcome) {
+      case 'sent':
+        return `Status updated to "${status}" and confirmation email sent to ${user.email}.`;
+      case 'failed':
+        return `Status updated to "${status}", but email delivery failed. Open Notifications to view the error and retry.`;
+      case 'skipped_duplicate':
+        return `Status updated to "${status}". Duplicate email prevented because a "${status}" email was already sent.`;
+      case 'skipped_preference':
+        return `Status updated to "${status}". Email skipped because decision email alerts are turned off in your preferences.`;
+      case 'skipped_unchanged':
+        return `Application is already marked "${status}". No duplicate email was sent.`;
+      default:
+        return `Application status updated to "${status}".`;
+    }
+  };
+
+  const openOfficialStatusModal = (app: ApplicationRecord) => {
+    setStatusModalApp(app);
+    setOfficialStatusChoice(app.status);
+    setOfficialPortalConfirmed(false);
+    setOfficialStatusError('');
+  };
+
+  const handleSaveOfficialStatus = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!statusModalApp) return;
+    if (!officialPortalConfirmed) {
+      setOfficialStatusError(
+        'Please confirm that this status matches what you saw on the official scholarship portal.'
+      );
+      return;
+    }
+    setOfficialStatusSaving(true);
+    setOfficialStatusError('');
+    setApplicationFeedback(null);
+    try {
+      const res = await api.updateApplicationOfficialStatus(statusModalApp.id, {
+        status: officialStatusChoice,
+        confirmedFromOfficialPortal: true,
+      });
+      const text = formatEmailOutcome(res.emailOutcome, res.application.status);
+      setApplicationFeedback({
+        type: res.emailOutcome === 'failed' ? 'err' : 'ok',
+        text,
+      });
+      setStatusModalApp(null);
+      await Promise.all([
+        onApplicationsChanged ? onApplicationsChanged() : Promise.resolve(),
+        loadEmailHistory(),
+      ]);
+    } catch (err) {
+      setOfficialStatusError(
+        err instanceof Error ? err.message : 'Unable to update application status.'
+      );
+    } finally {
+      setOfficialStatusSaving(false);
+    }
+  };
+
+  const handleSaveEmailPrefs = async (next: {
+    statusDecisionEmails: boolean;
+    deadlineReminders: boolean;
+    newScholarshipAlerts: boolean;
+  }) => {
+    setEmailPrefsSaving(true);
+    try {
+      const res = await api.updateEmailPreferences(next);
+      setEmailPrefs(res.preferences);
+    } finally {
+      setEmailPrefsSaving(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadMatches();
+  }, [profile, refreshKey, loadMatches]);
+
+  useEffect(() => {
+    void loadDeadlines();
+  }, [savedIds.size, applications.length, refreshKey, loadDeadlines]);
+
+  useEffect(() => {
+    let active = true;
+    void loadVaultDocuments();
+    void loadChecklist();
     api
-      .getMatches()
+      .getCompareList()
       .then((res) => {
-        if (active) setMatches(res.matches);
+        if (!active) return;
+        setCompareIds(res.scholarshipIds);
       })
-      .catch((err) => {
-        if (active) {
-          setMatchesError(
-            err instanceof Error ? err.message : 'Unable to compute eligibility matches.'
-          );
-        }
-      })
-      .finally(() => {
-        if (active) setMatchesLoading(false);
+      .catch(() => {
+        // Non-blocking
       });
     return () => {
       active = false;
     };
-  }, [profile, refreshKey]);
+  }, [refreshKey, loadVaultDocuments, loadChecklist]);
+
+  useEffect(() => {
+    if (!compareNotice) return;
+    const t = setTimeout(() => setCompareNotice(''), 3200);
+    return () => clearTimeout(t);
+  }, [compareNotice]);
 
   const appliedIds = useMemo(
     () => new Set(applications.map((a) => a.scholarshipId)),
     [applications]
   );
 
+  const matchById = useMemo(() => {
+    const map = new Map<string, StudentMatchEntry>();
+    for (const m of matches) {
+      map.set(m.scholarship.id, m);
+    }
+    return map;
+  }, [matches]);
+
   const eligibilityMap = useMemo(() => {
     const map = new Map<string, EligibilityResult>();
     for (const m of matches) {
       map.set(m.scholarship.id, m.eligibility);
+    }
+    return map;
+  }, [matches]);
+
+  const readinessMap = useMemo(() => {
+    const map = new Map<string, ScholarshipDocumentReadiness>();
+    for (const m of matches) {
+      map.set(m.scholarship.id, m.documentReadiness);
     }
     return map;
   }, [matches]);
@@ -205,14 +462,17 @@ export function StudentDashboard({
     () => matches.filter((m) => m.eligibility.status === 'Eligible').length,
     [matches]
   );
-  const potentialCount = useMemo(
-    () => matches.filter((m) => m.eligibility.status === 'Potentially Eligible').length,
+  const verifyCount = useMemo(
+    () => matches.filter((m) => m.eligibility.status === 'Needs Verification').length,
     [matches]
   );
-  const notEligibleCount = useMemo(
-    () => matches.filter((m) => m.eligibility.status === 'Not Eligible').length,
-    [matches]
-  );
+
+  const avgDocReadiness = useMemo(() => {
+    const active = matches.filter((m) => m.eligibility.status !== 'Not Eligible');
+    if (active.length === 0) return 0;
+    const sum = active.reduce((acc, m) => acc + m.documentReadiness.percent, 0);
+    return Math.round(sum / active.length);
+  }, [matches]);
 
   const upcomingDeadlines = useMemo(() => {
     return matches
@@ -227,10 +487,108 @@ export function StudentDashboard({
       .slice(0, 4);
   }, [matches]);
 
-  const filteredMatches = useMemo(() => {
-    if (matchFilter === 'All') return matches;
-    return matches.filter((m) => m.eligibility.status === matchFilter);
-  }, [matches, matchFilter]);
+  const recommendedMatches = useMemo(() => {
+    const rank = (status: EligibilityStatus) =>
+      status === 'Eligible' ? 0 : status === 'Needs Verification' ? 1 : 2;
+    return [...matches]
+      .filter((m) => m.eligibility.status !== 'Not Eligible')
+      .sort((a, b) => {
+        const diff = rank(a.eligibility.status) - rank(b.eligibility.status);
+        if (diff !== 0) return diff;
+        return b.eligibility.matchScore - a.eligibility.matchScore;
+      })
+      .slice(0, 3);
+  }, [matches]);
+
+  const applicationPipeline = useMemo(() => {
+    const total = applications.length;
+    const stages = [
+      { key: 'Submitted', label: 'Submitted', barClass: 'bg-[#52645C]' },
+      { key: 'Under Review', label: 'Under Review', barClass: 'bg-[#D6B66A]' },
+      { key: 'Approved', label: 'Approved', barClass: 'bg-[#145C45]' },
+      { key: 'Rejected', label: 'Rejected', barClass: 'bg-[#8C3B32]' },
+    ] as const;
+    return stages.map((stage) => {
+      const count = applications.filter((a) => a.status === stage.key).length;
+      return {
+        ...stage,
+        count,
+        percent: total > 0 ? Math.round((count / total) * 100) : 0,
+      };
+    });
+  }, [applications]);
+
+  const handleToggleChecklistKey = async (key: string) => {
+    const prev = readyDocKeys;
+    const next = prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key];
+    setReadyDocKeys(next);
+    setChecklistSaving(true);
+    try {
+      await api.updateDocumentsChecklist(next);
+      await loadMatches();
+    } catch {
+      setReadyDocKeys(prev);
+    } finally {
+      setChecklistSaving(false);
+    }
+  };
+
+  const handleToggleCompare = async (scholarship: Scholarship) => {
+    const exists = compareIds.includes(scholarship.id);
+    if (!exists && compareIds.length >= 4) {
+      setCompareNotice('You can compare up to 4 scholarships at a time. Remove one first.');
+      return;
+    }
+    const prev = compareIds;
+    const next = exists
+      ? prev.filter((id) => id !== scholarship.id)
+      : [...prev, scholarship.id];
+    setCompareIds(next);
+    setCompareNotice(
+      exists
+        ? `Removed "${scholarship.title.slice(0, 38)}…" from comparison.`
+        : `Added to comparison (${next.length}/4).`
+    );
+    try {
+      await api.updateCompareList(next);
+    } catch {
+      setCompareIds(prev);
+      setCompareNotice('Unable to update comparison list.');
+    }
+  };
+
+  const handleClearCompare = async () => {
+    const prev = compareIds;
+    setCompareIds([]);
+    try {
+      await api.updateCompareList([]);
+    } catch {
+      setCompareIds(prev);
+    }
+  };
+
+  const handleReplaceCompareIds = async (ids: string[]) => {
+    const unique = Array.from(new Set(ids)).slice(0, 4);
+    const prev = compareIds;
+    setCompareIds(unique);
+    try {
+      await api.updateCompareList(unique);
+      setCompareNotice(`Loaded ${unique.length} eligible scholarships for comparison.`);
+    } catch {
+      setCompareIds(prev);
+      setCompareNotice('Unable to update comparison list.');
+    }
+  };
+
+  const openDetailPage = (scholarshipId: string) => {
+    if (section !== 'detail') {
+      setPreviousSection(section);
+    }
+    setDetailScholarshipId(scholarshipId);
+    setSection('detail');
+    setSidebarOpen(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
 
   const handleProfileSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -273,7 +631,7 @@ export function StudentDashboard({
       onProfileUpdated(res.user, res.profile);
       setProfileFeedback({
         type: 'ok',
-        text: 'Profile saved. Your eligibility matches have been refreshed.',
+        text: 'Profile saved. Your eligibility results and alternative recommendations have been updated.',
       });
     } catch (err) {
       setProfileFeedback({
@@ -301,8 +659,12 @@ export function StudentDashboard({
     count?: number;
   }> = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-    { id: 'matches', label: 'Eligibility Match', icon: BadgeCheck, count: eligibleCount },
+    { id: 'matches', label: 'Eligibility Results', icon: BadgeCheck, count: eligibleCount },
     { id: 'explorer', label: 'Explore Scholarships', icon: Compass },
+    { id: 'compare', label: 'Compare Scholarships', icon: GitCompare, count: compareIds.length },
+    { id: 'vault', label: 'My Documents', icon: FolderOpen, count: vaultDocs.length },
+    { id: 'documents', label: 'Document Readiness', icon: FileCheck2 },
+    { id: 'deadlines', label: 'Deadline Tracker', icon: CalendarClock },
     { id: 'saved', label: 'Saved', icon: Bookmark, count: savedScholarships.length },
     { id: 'applications', label: 'Applications', icon: FileText, count: applications.length },
     { id: 'profile', label: 'My Profile', icon: User },
@@ -312,7 +674,10 @@ export function StudentDashboard({
   const selectSection = (next: StudentSection) => {
     setSection(next);
     setSidebarOpen(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
+
+  const activeDetailEntry = detailScholarshipId ? matchById.get(detailScholarshipId) : null;
 
   return (
     <div className="min-h-screen bg-[#F4F0E6] flex">
@@ -354,7 +719,8 @@ export function StudentDashboard({
         <nav className="flex-1 px-3 py-5 space-y-1 overflow-y-auto" aria-label="Student menu">
           {navItems.map((item) => {
             const Icon = item.icon;
-            const active = section === item.id;
+            const active =
+              section === item.id || (section === 'detail' && previousSection === item.id);
             return (
               <button
                 key={item.id}
@@ -419,12 +785,24 @@ export function StudentDashboard({
             <div className="min-w-0">
               <p className="text-xs text-[#52645C] truncate">Student Portal</p>
               <p className="font-display text-sm font-semibold text-[#24332D] truncate">
-                {navItems.find((i) => i.id === section)?.label}
+                {section === 'detail'
+                  ? 'Scholarship Details'
+                  : navItems.find((i) => i.id === section)?.label}
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
+            {compareIds.length > 0 && section !== 'compare' && (
+              <button
+                type="button"
+                onClick={() => selectSection('compare')}
+                className="hidden sm:inline-flex items-center gap-1.5 rounded-xl border border-[#145C45] bg-[#EDF5F1] px-3 py-1.5 text-xs font-semibold text-[#145C45] hover:bg-[#145C45] hover:text-white transition-colors whitespace-nowrap"
+              >
+                <GitCompare className="w-3.5 h-3.5" />
+                <span>Compare ({compareIds.length})</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => selectSection('notifications')}
@@ -449,130 +827,400 @@ export function StudentDashboard({
           </div>
         </header>
 
-        <main className="flex-1 p-5 sm:p-8 max-w-6xl w-full mx-auto space-y-8">
+        <main className="flex-1 p-5 sm:p-8 max-w-6xl w-full mx-auto space-y-8 pb-24">
+          {compareNotice && (
+            <div className="rounded-xl bg-[#EDF5F1] border border-[#C3DEC9] px-4 py-2.5 text-xs font-medium text-[#145C45]">
+              {compareNotice}
+            </div>
+          )}
+
           {/* OVERVIEW */}
           {section === 'overview' && (
-            <>
+            <motion.div
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.25 }}
+              className="space-y-7"
+            >
               <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
                 <div>
                   <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[#24332D]">
                     Welcome back, {user.fullName.split(' ')[0]}
                   </h1>
                   <p className="mt-1 text-sm text-[#52645C]">
-                    Track your profile completion, eligible scholarships, upcoming deadlines, and
-                    application updates.
+                    Track verified eligibility results, document readiness, comparisons, and
+                    official portal deadlines in one workspace.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => selectSection('explorer')}
-                  className="self-start sm:self-auto rounded-xl bg-[#145C45] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#0E4332] transition-colors whitespace-nowrap"
-                >
-                  Explore scholarships
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="emeraldOutline"
+                    onClick={() => {
+                      setMatchInitialFilter('All');
+                      selectSection('matches');
+                    }}
+                  >
+                    Eligibility results
+                  </Button>
+                  <Button type="button" onClick={() => selectSection('explorer')}>
+                    Explore scholarships
+                  </Button>
+                </div>
               </div>
 
-              {/* Profile Completion Card */}
-              <div className="card-surface rounded-2xl p-6">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3">
-                  <div>
-                    <h2 className="font-display text-base font-semibold text-[#24332D]">
-                      Profile Completion
-                    </h2>
-                    <p className="text-xs text-[#52645C]">
-                      {completion.percent === 100
-                        ? 'Your profile is complete for full rule-based eligibility checks.'
-                        : `${completion.missingFields.length} field(s) remaining for accurate matching: ${completion.missingFields.slice(0, 4).join(', ')}${completion.missingFields.length > 4 ? '…' : ''}`}
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-4">
+              {/* Dual Progress Indicators: Profile & Document Readiness */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                <Card className="p-6 space-y-3 hover:border-[#145C45]/50 transition-all duration-200">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <h2 className="font-display text-base font-semibold text-[#24332D]">
+                        Profile Completion
+                      </h2>
+                      <p className="text-xs text-[#52645C]">
+                        {completion.percent === 100
+                          ? 'Complete for full rule-based eligibility checks.'
+                          : `${completion.missingFields.length} field(s) remaining for accurate matching`}
+                      </p>
+                    </div>
                     <span className="font-mono text-2xl font-semibold text-[#145C45] tabular-nums">
                       {completion.percent}%
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => selectSection('profile')}
-                      className="rounded-xl border border-[#145C45] px-3.5 py-2 text-xs font-semibold text-[#145C45] hover:bg-[#145C45] hover:text-white transition-colors whitespace-nowrap"
-                    >
-                      {completion.percent === 100 ? 'Edit profile' : 'Complete profile'}
-                    </button>
                   </div>
-                </div>
-                <div className="h-2.5 w-full rounded-full bg-[#ECE6D8] overflow-hidden">
-                  <div
-                    className="h-full rounded-full bg-[#145C45] transition-all duration-300"
-                    style={{ width: `${completion.percent}%` }}
+                  <Progress
+                    value={completion.percent}
+                    aria-label={`Profile completion ${completion.percent}%`}
+                    indicatorClassName="bg-[#145C45]"
                   />
-                </div>
+                  <button
+                    type="button"
+                    onClick={() => selectSection('profile')}
+                    className="text-xs font-semibold text-[#145C45] hover:underline"
+                  >
+                    {completion.percent === 100 ? 'Review profile →' : 'Complete profile →'}
+                  </button>
+                </Card>
+
+                <Card className="p-6 space-y-3 hover:border-[#38A581]/60 transition-all duration-200">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <h2 className="font-display text-base font-semibold text-[#24332D]">
+                        Average Document Readiness
+                      </h2>
+                      <p className="text-xs text-[#52645C]">
+                        Across your eligible and pending official scholarship schemes
+                      </p>
+                    </div>
+                    <span className="font-mono text-2xl font-semibold text-[#38A581] tabular-nums">
+                      {avgDocReadiness}%
+                    </span>
+                  </div>
+                  <Progress
+                    value={avgDocReadiness}
+                    aria-label={`Average document readiness ${avgDocReadiness}%`}
+                    indicatorClassName="bg-[#38A581]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => selectSection('documents')}
+                    className="text-xs font-semibold text-[#145C45] hover:underline"
+                  >
+                    Update document checklist →
+                  </button>
+                </Card>
               </div>
 
               {/* Summary KPI Grid */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-                <div className="card-surface rounded-2xl p-5">
-                  <p className="text-xs text-[#52645C]">Total Available</p>
+                <Card className="p-5 hover:-translate-y-0.5 transition-all duration-200">
+                  <p className="text-xs text-[#52645C]">Verified Schemes</p>
                   <p className="mt-2 font-mono text-3xl font-semibold text-[#24332D] tabular-nums">
                     {matches.length}
                   </p>
-                  <p className="mt-1 text-xs text-[#52645C]">Sample scholarships open</p>
-                </div>
+                  <p className="mt-1 text-xs text-[#52645C]">From official portals</p>
+                </Card>
                 <button
                   type="button"
                   onClick={() => {
-                    setMatchFilter('Eligible');
+                    setMatchInitialFilter('Eligible');
                     selectSection('matches');
                   }}
-                  className="card-surface rounded-2xl p-5 text-left hover:border-[#145C45] transition-colors"
+                  className="card-surface rounded-2xl p-5 text-left hover:-translate-y-0.5 hover:border-[#145C45] hover:shadow-md transition-all duration-200 cursor-pointer"
                 >
                   <p className="text-xs text-[#52645C]">Matching Profile</p>
                   <p className="mt-2 font-mono text-3xl font-semibold text-[#145C45] tabular-nums">
                     {eligibleCount}
                   </p>
-                  <p className="mt-1 text-xs text-[#145C45]">
-                    +{potentialCount} potentially eligible
+                  <p className="mt-1 text-xs text-[#8A691E]">
+                    +{verifyCount} needs verification
                   </p>
                 </button>
                 <button
                   type="button"
                   onClick={() => selectSection('saved')}
-                  className="card-surface rounded-2xl p-5 text-left hover:border-[#145C45] transition-colors"
+                  className="card-surface rounded-2xl p-5 text-left hover:-translate-y-0.5 hover:border-[#145C45] hover:shadow-md transition-all duration-200 cursor-pointer"
                 >
                   <p className="text-xs text-[#52645C]">Saved Scholarships</p>
                   <p className="mt-2 font-mono text-3xl font-semibold text-[#24332D] tabular-nums">
                     {savedScholarships.length}
                   </p>
-                  <p className="mt-1 text-xs text-[#52645C]">Bookmarked to review</p>
+                  <p className="mt-1 text-xs text-[#52645C]">Reminders active</p>
                 </button>
                 <button
                   type="button"
                   onClick={() => selectSection('applications')}
-                  className="card-surface rounded-2xl p-5 text-left hover:border-[#145C45] transition-colors"
+                  className="card-surface rounded-2xl p-5 text-left hover:-translate-y-0.5 hover:border-[#145C45] hover:shadow-md transition-all duration-200 cursor-pointer"
                 >
-                  <p className="text-xs text-[#52645C]">Applied</p>
+                  <p className="text-xs text-[#52645C]">Tracked Apps</p>
                   <p className="mt-2 font-mono text-3xl font-semibold text-[#24332D] tabular-nums">
                     {applications.length}
                   </p>
-                  <p className="mt-1 text-xs text-[#52645C]">Submitted applications</p>
+                  <p className="mt-1 text-xs text-[#52645C]">Application records</p>
                 </button>
               </div>
+
+              {/* Recommended Scholarships For You */}
+              <Card className="p-6 space-y-5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-display text-lg font-semibold text-[#24332D]">
+                      Recommended Scholarships For You
+                    </h2>
+                    <p className="text-xs text-[#52645C] mt-0.5">
+                      Top verified matches ranked by your profile eligibility and score.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMatchInitialFilter('All');
+                      selectSection('matches');
+                    }}
+                    className="text-xs font-semibold text-[#145C45] hover:underline self-start sm:self-auto"
+                  >
+                    View all matches →
+                  </button>
+                </div>
+
+                {matchesLoading ? (
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    {[1, 2, 3].map((i) => (
+                      <div
+                        key={i}
+                        className="rounded-xl border border-[#ECE6D8] bg-[#FAF8F3] p-4 space-y-3"
+                      >
+                        <Skeleton className="h-3.5 w-24" />
+                        <Skeleton className="h-5 w-full" />
+                        <Skeleton className="h-3.5 w-2/3" />
+                        <Skeleton className="h-2 w-full" />
+                        <div className="flex gap-2 pt-2">
+                          <Skeleton className="h-8 flex-1" />
+                          <Skeleton className="h-8 flex-1" />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : recommendedMatches.length === 0 ? (
+                  <div className="rounded-xl border border-[#ECE6D8] bg-[#FAF8F3] p-6 text-center space-y-2">
+                    <p className="text-sm font-medium text-[#24332D]">
+                      Complete your student profile to unlock tailored recommendations.
+                    </p>
+                    <Button
+                      type="button"
+                      variant="emeraldOutline"
+                      size="sm"
+                      onClick={() => selectSection('profile')}
+                    >
+                      Complete profile
+                    </Button>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    {recommendedMatches.map((entry, idx) => {
+                      const sch = entry.scholarship;
+                      const isSaved = savedIds.has(sch.id);
+                      const isCompared = compareIds.includes(sch.id);
+                      const validUrl = Boolean(sch.officialUrl && isValidHttpUrl(sch.officialUrl));
+                      return (
+                        <motion.div
+                          key={sch.id}
+                          initial={{ opacity: 0, y: 10 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          transition={{ duration: 0.25, delay: idx * 0.05 }}
+                          className="flex flex-col justify-between rounded-xl border border-[#E3DCCD] bg-[#FAF8F3]/70 p-4 hover:border-[#145C45] hover:bg-white transition-all duration-200"
+                        >
+                          <div className="space-y-2.5">
+                            <div className="flex items-start justify-between gap-2">
+                              <EligibilityStatusText status={entry.eligibility.status} />
+                              <span className="font-mono text-xs font-semibold text-[#145C45] tabular-nums">
+                                {entry.eligibility.matchScore}% match
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => openDetailPage(sch.id)}
+                              className="text-left font-display text-sm font-semibold text-[#24332D] hover:text-[#145C45] leading-snug line-clamp-2"
+                            >
+                              {sch.title}
+                            </button>
+                            <p className="text-xs text-[#52645C] truncate">{sch.provider}</p>
+                            <Progress
+                              value={entry.eligibility.matchScore}
+                              className="h-1.5"
+                              aria-label={`${entry.eligibility.matchScore}% eligibility match`}
+                              indicatorClassName={
+                                entry.eligibility.status === 'Eligible'
+                                  ? 'bg-[#145C45]'
+                                  : 'bg-[#D6B66A]'
+                              }
+                            />
+                            <div className="flex items-center justify-between text-xs text-[#52645C] pt-1 tabular-nums">
+                              <span className="font-medium text-[#24332D]">
+                                {sch.amount > 0
+                                  ? formatCurrency(sch.amount, sch.currency)
+                                  : 'Fee waiver'}
+                              </span>
+                              <span>{getDisplayDeadline(sch)}</span>
+                            </div>
+                          </div>
+
+                          <div className="mt-4 pt-3 border-t border-[#ECE6D8] flex items-center justify-between gap-1.5">
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => onToggleSave(sch)}
+                                aria-label={isSaved ? 'Remove bookmark' : 'Save scholarship'}
+                                className={`p-1.5 rounded-lg border transition-colors ${
+                                  isSaved
+                                    ? 'border-[#145C45] bg-[#EDF5F1] text-[#145C45]'
+                                    : 'border-[#DDD5C4] bg-white text-[#52645C] hover:text-[#145C45]'
+                                }`}
+                              >
+                                <Bookmark
+                                  className="w-3.5 h-3.5"
+                                  fill={isSaved ? 'currentColor' : 'none'}
+                                />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleToggleCompare(sch)}
+                                aria-label={
+                                  isCompared ? 'Remove from comparison' : 'Add to comparison'
+                                }
+                                className={`p-1.5 rounded-lg border transition-colors ${
+                                  isCompared
+                                    ? 'border-[#145C45] bg-[#EDF5F1] text-[#145C45]'
+                                    : 'border-[#DDD5C4] bg-white text-[#52645C] hover:text-[#145C45]'
+                                }`}
+                              >
+                                <GitCompare className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                onClick={() => openDetailPage(sch.id)}
+                                className="h-8 px-2.5 text-xs"
+                              >
+                                Details
+                              </Button>
+                              {validUrl && (
+                                <a
+                                  href={sch.officialUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 h-8 px-2.5 rounded-xl bg-[#145C45] text-white text-xs font-semibold hover:bg-[#0E4332] transition-colors whitespace-nowrap"
+                                >
+                                  Apply Now
+                                  <ExternalLink className="w-3 h-3" />
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                        </motion.div>
+                      );
+                    })}
+                  </div>
+                )}
+              </Card>
+
+              {/* Recharts Dashboard Visualizations */}
+              <DashboardCharts
+                matches={matches}
+                onSelectEligibility={(status) => {
+                  setMatchInitialFilter(status);
+                  selectSection('matches');
+                }}
+              />
+
+              {/* Application Progress Pipeline */}
+              <Card className="p-6 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-display text-base font-semibold text-[#24332D]">
+                      Application Progress Pipeline
+                    </h2>
+                    <p className="text-xs text-[#52645C] mt-0.5">
+                      Live status breakdown across your {applications.length} tracked official
+                      application{applications.length === 1 ? '' : 's'}.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => selectSection('applications')}
+                    className="text-xs font-semibold text-[#145C45] hover:underline self-start sm:self-auto"
+                  >
+                    Manage applications →
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                  {applicationPipeline.map((stage) => (
+                    <div
+                      key={stage.key}
+                      className="rounded-xl border border-[#ECE6D8] bg-[#FAF8F3] p-4 space-y-2.5"
+                    >
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span className="text-xs font-medium text-[#52645C]">{stage.label}</span>
+                        <span className="font-mono text-lg font-semibold text-[#24332D] tabular-nums">
+                          {stage.count}
+                        </span>
+                      </div>
+                      <Progress
+                        value={stage.percent}
+                        className="h-2"
+                        aria-label={`${stage.label}: ${stage.count} (${stage.percent}%)`}
+                        indicatorClassName={stage.barClass}
+                      />
+                      <p className="text-[11px] text-[#52645C] tabular-nums">
+                        {stage.percent}% of tracked apps
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </Card>
 
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                 {/* Upcoming Deadlines */}
                 <div className="card-surface rounded-2xl p-6">
                   <div className="flex items-center justify-between mb-4">
                     <h2 className="font-display text-base font-semibold text-[#24332D]">
-                      Upcoming Deadlines
+                      Deadline Tracker Preview
                     </h2>
                     <button
                       type="button"
-                      onClick={() => selectSection('explorer')}
+                      onClick={() => selectSection('deadlines')}
                       className="text-xs font-semibold text-[#145C45] hover:underline"
                     >
-                      View all
+                      Open tracker
                     </button>
                   </div>
                   <ul className="divide-y divide-[#ECE6D8]">
                     {upcomingDeadlines.map((sch) => {
-                      const hasDate = Boolean(sch.deadline && /^\d{4}-\d{2}-\d{2}$/.test(sch.deadline));
+                      const hasDate = Boolean(
+                        sch.deadline && /^\d{4}-\d{2}-\d{2}$/.test(sch.deadline)
+                      );
                       const days = hasDate ? daysUntilDeadline(sch.deadline) : 9999;
                       return (
                         <li
@@ -582,9 +1230,7 @@ export function StudentDashboard({
                           <div className="min-w-0">
                             <button
                               type="button"
-                              onClick={() =>
-                                onViewDetails(sch, eligibilityMap.get(sch.id))
-                              }
+                              onClick={() => openDetailPage(sch.id)}
                               className="text-sm font-semibold text-[#24332D] hover:text-[#145C45] text-left truncate block max-w-full"
                             >
                               {sch.title}
@@ -598,10 +1244,14 @@ export function StudentDashboard({
                           </div>
                           <span
                             className={`text-xs font-semibold whitespace-nowrap tabular-nums ${
-                              hasDate && days <= 14 ? 'text-[#8A691E]' : 'text-[#52645C]'
+                              hasDate && days <= 14 ? 'text-[#8C3B32]' : 'text-[#52645C]'
                             }`}
                           >
-                            {hasDate ? (days === 0 ? 'Today' : `${days}d left`) : sch.applicationStatus}
+                            {hasDate
+                              ? days === 0
+                                ? 'Today'
+                                : `${days}d left`
+                              : sch.applicationStatus}
                           </span>
                         </li>
                       );
@@ -657,222 +1307,27 @@ export function StudentDashboard({
                   )}
                 </div>
               </div>
-            </>
+            </motion.div>
           )}
 
-          {/* SMART ELIGIBILITY MATCHING */}
+          {/* ELIGIBILITY RESULTS */}
           {section === 'matches' && (
-            <div className="space-y-6">
-              <div>
-                <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[#24332D]">
-                  Smart Eligibility Matching
-                </h1>
-                <p className="mt-1 text-sm text-[#52645C]">
-                  Deterministic rule-based comparison between your profile and each sample
-                  scholarship’s criteria. Eligibility matching is guidance only and{' '}
-                  <strong className="font-semibold text-[#24332D]">
-                    never guarantees scholarship approval
-                  </strong>
-                  .
-                </p>
-              </div>
-
-              {completion.percent < 100 && (
-                <div className="rounded-2xl bg-[#FAF4E4] border border-[#E5D3A3] px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="text-sm text-[#5C4512]">
-                    Your profile is <strong className="tabular-nums">{completion.percent}%</strong>{' '}
-                    complete. Fill out missing fields to move Potentially Eligible awards into
-                    clear results.
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => selectSection('profile')}
-                    className="rounded-xl bg-[#145C45] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0E4332] whitespace-nowrap shrink-0"
-                  >
-                    Update profile
-                  </button>
-                </div>
-              )}
-
-              <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#ECE6D8] w-fit">
-                {(
-                  [
-                    ['Eligible', eligibleCount],
-                    ['Potentially Eligible', potentialCount],
-                    ['Not Eligible', notEligibleCount],
-                    ['All', matches.length],
-                  ] as const
-                ).map(([label, count]) => (
-                  <button
-                    key={label}
-                    type="button"
-                    onClick={() => setMatchFilter(label)}
-                    className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap tabular-nums ${
-                      matchFilter === label
-                        ? 'bg-white text-[#145C45] shadow-xs'
-                        : 'text-[#52645C] hover:text-[#24332D]'
-                    }`}
-                  >
-                    {label} ({count})
-                  </button>
-                ))}
-              </div>
-
-              {matchesError && (
-                <div className="rounded-xl bg-[#FDF2F2] border border-[#F1C5C5] px-4 py-3 text-sm text-[#8C2B2B]">
-                  {matchesError}
-                </div>
-              )}
-
-              {matchesLoading ? (
-                <div className="space-y-4">
-                  {[1, 2, 3].map((i) => (
-                    <div key={i} className="card-surface rounded-2xl h-36 animate-pulse" />
-                  ))}
-                </div>
-              ) : filteredMatches.length === 0 ? (
-                <div className="card-surface rounded-2xl p-10 text-center">
-                  <p className="font-display text-base font-semibold text-[#24332D]">
-                    No scholarships in “{matchFilter}”
-                  </p>
-                  <p className="mt-1 text-sm text-[#52645C]">
-                    Switch tabs above or update your academic and income details in My Profile.
-                  </p>
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  {filteredMatches.map(({ scholarship, eligibility }) => {
-                    const isApplied = appliedIds.has(scholarship.id);
-                    const isSaved = savedIds.has(scholarship.id);
-                    return (
-                      <article
-                        key={scholarship.id}
-                        className="card-surface rounded-2xl p-6 space-y-4"
-                      >
-                        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                          <div>
-                            <div className="flex flex-wrap items-center gap-2 text-xs text-[#52645C]">
-                              <span>{scholarship.providerType}</span>
-                              <span aria-hidden="true">·</span>
-                              <span>
-                                {scholarship.scope === 'State' && scholarship.targetState
-                                  ? scholarship.targetState
-                                  : 'National'}
-                              </span>
-                              <span aria-hidden="true">·</span>
-                              <span className="font-mono text-[#145C45] font-semibold tabular-nums">
-                                {scholarship.amount > 0
-                                  ? formatCurrency(scholarship.amount, scholarship.currency)
-                                  : 'Fee waiver'}
-                              </span>
-                              <span aria-hidden="true">·</span>
-                              <span className="tabular-nums">
-                                Deadline: {getDisplayDeadline(scholarship)}
-                              </span>
-                            </div>
-                            <h3 className="mt-1.5 font-display text-lg font-semibold text-[#24332D]">
-                              {scholarship.title}
-                            </h3>
-                            <p className="text-xs text-[#52645C]">{scholarship.provider}</p>
-                          </div>
-                          <EligibilityStatusText status={eligibility.status} />
-                        </div>
-
-                        <div className="grid md:grid-cols-2 gap-4 pt-3 border-t border-[#ECE6D8] text-xs">
-                          <div>
-                            <p className="font-semibold text-[#24332D] mb-1.5">
-                              Matched Criteria ({eligibility.matchedReasons.length})
-                            </p>
-                            {eligibility.matchedReasons.length === 0 ? (
-                              <p className="text-[#52645C]">No criteria verified yet.</p>
-                            ) : (
-                              <ul className="space-y-1">
-                                {eligibility.matchedReasons.map((r) => (
-                                  <li
-                                    key={r}
-                                    className="flex items-start gap-1.5 text-[#145C45]"
-                                  >
-                                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                                    <span>{r}</span>
-                                  </li>
-                                ))}
-                              </ul>
-                            )}
-                          </div>
-
-                          <div>
-                            {eligibility.unmetReasons.length > 0 && (
-                              <div className="mb-3">
-                                <p className="font-semibold text-[#8C3B32] mb-1.5">
-                                  Not Matching ({eligibility.unmetReasons.length})
-                                </p>
-                                <ul className="space-y-1">
-                                  {eligibility.unmetReasons.map((r) => (
-                                    <li
-                                      key={r}
-                                      className="flex items-start gap-1.5 text-[#8C3B32]"
-                                    >
-                                      <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                                      <span>{r}</span>
-                                    </li>
-                                  ))}
-                                </ul>
-                              </div>
-                            )}
-                            {eligibility.missingProfileFields.length > 0 && (
-                              <div>
-                                <p className="font-semibold text-[#8A691E] mb-1">
-                                  Missing Profile Info
-                                </p>
-                                <p className="text-[#52645C]">
-                                  {eligibility.missingProfileFields.join(', ')}
-                                </p>
-                              </div>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="pt-3 border-t border-[#ECE6D8] flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => onViewDetails(scholarship, eligibility)}
-                            className="rounded-xl border border-[#DDD5C4] bg-white px-3.5 py-2 text-xs font-semibold text-[#24332D] hover:bg-[#F4F0E6]"
-                          >
-                            Details
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onToggleSave(scholarship)}
-                            className="rounded-xl border border-[#DDD5C4] bg-white px-3.5 py-2 text-xs font-semibold text-[#24332D] hover:bg-[#F4F0E6]"
-                          >
-                            {isSaved ? 'Saved' : 'Save'}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isApplied}
-                            onClick={() => onApply(scholarship)}
-                            className="rounded-xl border border-[#145C45] bg-white px-3.5 py-2 text-xs font-semibold text-[#145C45] hover:bg-[#EDF5F1] disabled:opacity-50"
-                          >
-                            {isApplied ? 'Tracked' : 'Track App'}
-                          </button>
-                          {scholarship.officialUrl && isValidHttpUrl(scholarship.officialUrl) && (
-                            <a
-                              href={scholarship.officialUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="ml-auto inline-flex items-center gap-1.5 rounded-xl bg-[#145C45] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0E4332]"
-                            >
-                              <span>Official Portal</span>
-                              <ExternalLink className="w-3.5 h-3.5" />
-                            </a>
-                          )}
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+            <EligibilityResultView
+              matches={matches}
+              loading={matchesLoading}
+              error={matchesError}
+              profilePercent={completion.percent}
+              savedIds={savedIds}
+              appliedIds={appliedIds}
+              compareIds={compareIds}
+              initialFilter={matchInitialFilter}
+              onViewDetails={(entry) => openDetailPage(entry.scholarship.id)}
+              onToggleSave={onToggleSave}
+              onToggleCompare={handleToggleCompare}
+              onApply={onApply}
+              onGoToProfile={() => selectSection('profile')}
+              onGoToDocuments={() => selectSection('documents')}
+            />
           )}
 
           {/* EXPLORER */}
@@ -880,10 +1335,86 @@ export function StudentDashboard({
             <ScholarshipExplorer
               savedIds={savedIds}
               appliedIds={appliedIds}
+              compareIds={compareIds}
               eligibilityMap={eligibilityMap}
-              onViewDetails={(sch) => onViewDetails(sch, eligibilityMap.get(sch.id))}
+              readinessMap={readinessMap}
+              onViewDetails={(sch) => openDetailPage(sch.id)}
               onToggleSave={onToggleSave}
+              onToggleCompare={handleToggleCompare}
               onApply={onApply}
+            />
+          )}
+
+          {/* COMPARE */}
+          {section === 'compare' && (
+            <ScholarshipCompare
+              matches={matches}
+              compareIds={compareIds}
+              onToggleCompare={handleToggleCompare}
+              onReplaceCompareIds={handleReplaceCompareIds}
+              onClearCompare={handleClearCompare}
+              onViewDetails={(entry) => openDetailPage(entry.scholarship.id)}
+              onGoToProfile={() => selectSection('profile')}
+              onGoToMatches={() => {
+                setMatchInitialFilter('All');
+                selectSection('matches');
+              }}
+              onGoToDocuments={() => selectSection('vault')}
+            />
+          )}
+
+          {/* MY DOCUMENTS (SECURE UPLOAD VAULT) */}
+          {section === 'vault' && (
+            <MyDocuments
+              documents={vaultDocs}
+              loading={vaultLoading}
+              error={vaultError}
+              matches={matches}
+              onDocumentsChanged={handleVaultDocumentsChanged}
+              onViewScholarship={(id) => openDetailPage(id)}
+            />
+          )}
+
+          {/* DOCUMENT READINESS */}
+          {section === 'documents' && (
+            <DocumentReadiness
+              matches={matches}
+              readyKeys={readyDocKeys}
+              uploadedLabels={uploadedDocLabels}
+              saving={checklistSaving}
+              onToggleKey={handleToggleChecklistKey}
+              onViewDetails={(entry) => openDetailPage(entry.scholarship.id)}
+              onOpenMyDocuments={() => selectSection('vault')}
+            />
+          )}
+
+          {/* DEADLINE TRACKER */}
+          {section === 'deadlines' && (
+            <DeadlineTracker
+              deadlines={deadlines}
+              loading={deadlinesLoading}
+              error={deadlinesError}
+              onViewScholarship={(sch) => openDetailPage(sch.id)}
+              onToggleSave={onToggleSave}
+            />
+          )}
+
+          {/* FULL SCHOLARSHIP DETAIL PAGE */}
+          {section === 'detail' && activeDetailEntry && (
+            <ScholarshipDetailPage
+              scholarship={activeDetailEntry.scholarship}
+              eligibility={activeDetailEntry.eligibility}
+              documentReadiness={activeDetailEntry.documentReadiness}
+              alternatives={activeDetailEntry.alternatives}
+              isSaved={savedIds.has(activeDetailEntry.scholarship.id)}
+              hasApplied={appliedIds.has(activeDetailEntry.scholarship.id)}
+              isCompared={compareIds.includes(activeDetailEntry.scholarship.id)}
+              onBack={() => selectSection(previousSection)}
+              onToggleSave={onToggleSave}
+              onToggleCompare={handleToggleCompare}
+              onApply={onApply}
+              onToggleChecklistDoc={handleToggleChecklistKey}
+              onSelectAlternative={(id) => openDetailPage(id)}
             />
           )}
 
@@ -895,8 +1426,8 @@ export function StudentDashboard({
                   Saved Scholarships
                 </h1>
                 <p className="mt-1 text-sm text-[#52645C]">
-                  Bookmarks trigger automated reminders when officially announced deadlines come
-                  within 14 days.
+                  Bookmarks trigger reminders when officially announced deadlines come within 14
+                  days.
                 </p>
               </div>
               {savedScholarships.length === 0 ? (
@@ -905,8 +1436,7 @@ export function StudentDashboard({
                     No saved scholarships yet
                   </h2>
                   <p className="mt-1 text-sm text-[#52645C]">
-                    Browse the Scholarship Explorer and bookmark opportunities you want to
-                    track.
+                    Browse Explore Scholarships and bookmark opportunities you want to track.
                   </p>
                   <button
                     type="button"
@@ -918,70 +1448,76 @@ export function StudentDashboard({
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-                  {savedScholarships.map((sch) => (
-                    <article
-                      key={sch.id}
-                      className="card-surface rounded-2xl p-6 flex flex-col justify-between"
-                    >
-                      <div>
-                        <div className="flex items-start justify-between gap-3">
-                          <p className="text-xs text-[#52645C]">
-                            {sch.providerType} · {sch.scope}
+                  {savedScholarships.map((sch) => {
+                    const isCompared = compareIds.includes(sch.id);
+                    return (
+                      <article
+                        key={sch.id}
+                        className="card-surface rounded-2xl p-6 flex flex-col justify-between"
+                      >
+                        <div>
+                          <div className="flex items-start justify-between gap-3">
+                            <p className="text-xs text-[#52645C]">
+                              {sch.providerType} · {sch.scope}
+                            </p>
+                            {eligibilityMap.has(sch.id) && (
+                              <EligibilityStatusText
+                                status={eligibilityMap.get(sch.id)!.status}
+                              />
+                            )}
+                          </div>
+                          <h3 className="mt-2 font-display text-lg font-semibold text-[#24332D]">
+                            {sch.title}
+                          </h3>
+                          <p className="text-sm text-[#52645C]">{sch.provider}</p>
+                          <p className="mt-3 font-mono text-sm font-semibold text-[#145C45] tabular-nums">
+                            {sch.amount > 0
+                              ? formatCurrency(sch.amount, sch.currency)
+                              : 'Fee waiver'}{' '}
+                            · Due {getDisplayDeadline(sch)}
                           </p>
-                          {eligibilityMap.has(sch.id) && (
-                            <EligibilityStatusText
-                              status={eligibilityMap.get(sch.id)!.status}
-                            />
+                        </div>
+                        <div className="mt-5 pt-4 border-t border-[#ECE6D8] flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => openDetailPage(sch.id)}
+                            className="rounded-xl border border-[#DDD5C4] px-3.5 py-2 text-xs font-semibold text-[#24332D] hover:bg-[#F4F0E6]"
+                          >
+                            Details
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleCompare(sch)}
+                            className={`rounded-xl border px-3 py-2 text-xs font-semibold ${
+                              isCompared
+                                ? 'border-[#145C45] bg-[#EDF5F1] text-[#145C45]'
+                                : 'border-[#DDD5C4] text-[#24332D] hover:bg-[#F4F0E6]'
+                            }`}
+                          >
+                            {isCompared ? 'In Compare' : 'Compare'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onToggleSave(sch)}
+                            className="rounded-xl border border-[#DDD5C4] px-3.5 py-2 text-xs font-semibold text-[#8C3B32] hover:bg-[#FDF2F2]"
+                          >
+                            Remove
+                          </button>
+                          {sch.officialUrl && isValidHttpUrl(sch.officialUrl) && (
+                            <a
+                              href={sch.officialUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="ml-auto inline-flex items-center gap-1.5 rounded-xl bg-[#145C45] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0E4332]"
+                            >
+                              <span>Apply Now</span>
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
                           )}
                         </div>
-                        <h3 className="mt-2 font-display text-lg font-semibold text-[#24332D]">
-                          {sch.title}
-                        </h3>
-                        <p className="text-sm text-[#52645C]">{sch.provider}</p>
-                        <p className="mt-3 font-mono text-sm font-semibold text-[#145C45] tabular-nums">
-                          {sch.amount > 0
-                            ? formatCurrency(sch.amount, sch.currency)
-                            : 'Fee waiver'}{' '}
-                          · Due {getDisplayDeadline(sch)}
-                        </p>
-                      </div>
-                      <div className="mt-5 pt-4 border-t border-[#ECE6D8] flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => onViewDetails(sch, eligibilityMap.get(sch.id))}
-                          className="rounded-xl border border-[#DDD5C4] px-3.5 py-2 text-xs font-semibold text-[#24332D] hover:bg-[#F4F0E6]"
-                        >
-                          Details
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onToggleSave(sch)}
-                          className="rounded-xl border border-[#DDD5C4] px-3.5 py-2 text-xs font-semibold text-[#8C3B32] hover:bg-[#FDF2F2]"
-                        >
-                          Remove
-                        </button>
-                        <button
-                          type="button"
-                          disabled={appliedIds.has(sch.id)}
-                          onClick={() => onApply(sch)}
-                          className="rounded-xl border border-[#145C45] bg-white px-3.5 py-2 text-xs font-semibold text-[#145C45] hover:bg-[#EDF5F1] disabled:opacity-50"
-                        >
-                          {appliedIds.has(sch.id) ? 'Tracked' : 'Track App'}
-                        </button>
-                        {sch.officialUrl && isValidHttpUrl(sch.officialUrl) && (
-                          <a
-                            href={sch.officialUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="ml-auto inline-flex items-center gap-1.5 rounded-xl bg-[#145C45] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0E4332]"
-                          >
-                            <span>Official Portal</span>
-                            <ExternalLink className="w-3.5 h-3.5" />
-                          </a>
-                        )}
-                      </div>
-                    </article>
-                  ))}
+                      </article>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1006,20 +1542,33 @@ export function StudentDashboard({
                 </div>
               )}
 
+              {applicationFeedback && (
+                <div
+                  role={applicationFeedback.type === 'err' ? 'alert' : 'status'}
+                  className={`rounded-xl border px-4 py-3 text-sm ${
+                    applicationFeedback.type === 'ok'
+                      ? 'bg-[#EDF5F1] border-[#C3DEC9] text-[#145C45]'
+                      : 'bg-[#FDF2F2] border-[#F1C5C5] text-[#8C2B2B]'
+                  }`}
+                >
+                  {applicationFeedback.text}
+                </div>
+              )}
+
               {applications.length === 0 ? (
                 <div className="card-surface rounded-2xl p-10 text-center">
                   <h2 className="font-display text-lg font-semibold text-[#24332D]">
-                    No applications submitted yet
+                    No applications tracked yet
                   </h2>
                   <p className="mt-1 text-sm text-[#52645C]">
-                    Apply to a scholarship to start tracking your review progress here.
+                    Apply on an official scholarship portal and record your progress here.
                   </p>
                   <button
                     type="button"
                     onClick={() => selectSection('matches')}
                     className="mt-5 rounded-xl bg-[#145C45] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#0E4332]"
                   >
-                    View eligible matches
+                    View eligibility results
                   </button>
                 </div>
               ) : (
@@ -1039,7 +1588,17 @@ export function StudentDashboard({
                             {app.scholarship?.provider}
                           </p>
                         </div>
-                        <ApplicationStatusText status={app.status} />
+                        <div className="flex flex-col sm:items-end gap-2 shrink-0">
+                          <ApplicationStatusText status={app.status} />
+                          <Button
+                            type="button"
+                            variant="emeraldOutline"
+                            size="sm"
+                            onClick={() => openOfficialStatusModal(app)}
+                          >
+                            Update from Official Portal
+                          </Button>
+                        </div>
                       </div>
 
                       <p className="text-sm leading-relaxed text-[#52645C]">
@@ -1401,10 +1960,144 @@ export function StudentDashboard({
                   ))}
                 </div>
               )}
+              <EmailPreferencesCard
+                preferences={emailPrefs}
+                saving={emailPrefsSaving}
+                onSave={handleSaveEmailPrefs}
+              />
+
+              <EmailDeliveryHistory
+                records={emailHistory}
+                loading={emailHistoryLoading}
+                providerStatus={emailProviderStatus}
+                showRecipient={true}
+                onRetry={async (id) => {
+                  await api.retryStudentEmailNotification(id);
+                  await loadEmailHistory();
+                }}
+              />
             </div>
           )}
         </main>
       </div>
+
+      {/* Update Official Portal Status Dialog */}
+      <Dialog
+        open={Boolean(statusModalApp)}
+        onOpenChange={(open) => {
+          if (!open) setStatusModalApp(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="font-display text-lg font-semibold text-[#24332D]">
+              Update Status from Official Portal
+            </DialogTitle>
+            <DialogDescription className="text-xs text-[#52645C] leading-relaxed">
+              Only record statuses confirmed on the official scholarship portal. Scholora never
+              sends approval or rejection emails based on eligibility predictions.
+            </DialogDescription>
+          </DialogHeader>
+
+          {statusModalApp && (
+            <form onSubmit={handleSaveOfficialStatus} className="space-y-4 pt-2">
+              <div className="rounded-xl bg-[#FAF8F3] border border-[#ECE6D8] px-4 py-3 text-xs">
+                <p className="font-display font-semibold text-[#24332D]">
+                  {statusModalApp.scholarship?.title || 'Scholarship Application'}
+                </p>
+                <p className="text-[#52645C] mt-0.5">{statusModalApp.scholarship?.provider}</p>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="official-status-select"
+                  className="block text-xs font-semibold text-[#24332D] mb-1.5"
+                >
+                  Confirmed Official Status
+                </label>
+                <select
+                  id="official-status-select"
+                  value={officialStatusChoice}
+                  onChange={(e) => setOfficialStatusChoice(e.target.value as ApplicationStatus)}
+                  className="w-full rounded-xl border border-[#DDD5C4] bg-white px-3.5 py-2.5 text-sm text-[#24332D] focus:border-[#145C45] focus:outline-none"
+                >
+                  <option value="Submitted">Submitted</option>
+                  <option value="Under Review">Under Review</option>
+                  <option value="Approved">Approved</option>
+                  <option value="Rejected">Rejected</option>
+                </select>
+                {(officialStatusChoice === 'Approved' || officialStatusChoice === 'Rejected') && (
+                  <p className="mt-1.5 text-xs text-[#52645C]">
+                    Saving a new <strong>{officialStatusChoice}</strong> status triggers an
+                    automated email to <strong>{user.email}</strong> (unless disabled in your email
+                    preferences or already sent).
+                  </p>
+                )}
+              </div>
+
+              <label className="flex items-start gap-2.5 rounded-xl border border-[#E3DCCD] bg-[#FAF8F3] p-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={officialPortalConfirmed}
+                  onChange={(e) => setOfficialPortalConfirmed(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-[#DDD5C4] text-[#145C45] focus:ring-[#145C45]"
+                />
+                <span className="text-xs text-[#24332D] leading-relaxed">
+                  I confirm this status matches the official scholarship portal.
+                </span>
+              </label>
+
+              {officialStatusError && (
+                <div
+                  role="alert"
+                  className="rounded-xl bg-[#FDF2F2] border border-[#F1C5C5] px-3.5 py-2.5 text-xs text-[#8C2B2B]"
+                >
+                  {officialStatusError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setStatusModalApp(null)}
+                >
+                  Cancel
+                </Button>
+                <Button type="submit" size="sm" disabled={officialStatusSaving}>
+                  {officialStatusSaving ? 'Saving…' : 'Save Official Status'}
+                </Button>
+              </div>
+            </form>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Floating Comparison Bar */}
+      <AnimatePresence>
+        {compareIds.length > 0 && section !== 'compare' && (
+          <motion.div
+            initial={{ opacity: 0, y: 20 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 20 }}
+            className="fixed bottom-5 left-1/2 -translate-x-1/2 lg:left-[calc(50%+8rem)] z-30 flex items-center gap-3 rounded-2xl bg-[#145C45] text-white px-5 py-3 shadow-xl border border-[#0E4332]"
+          >
+            <GitCompare className="w-4 h-4 text-[#D6B66A] shrink-0" />
+            <span className="text-xs sm:text-sm font-medium whitespace-nowrap tabular-nums">
+              {compareIds.length} scholarship{compareIds.length === 1 ? '' : 's'} selected to
+              compare
+            </span>
+            <button
+              type="button"
+              onClick={() => selectSection('compare')}
+              className="rounded-xl bg-white px-3.5 py-1.5 text-xs font-semibold text-[#145C45] hover:bg-[#F4F0E6] whitespace-nowrap"
+            >
+              Compare now
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

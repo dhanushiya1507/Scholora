@@ -1,7 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { Eye, EyeOff, KeyRound, ShieldCheck, X } from 'lucide-react';
+import { Eye, EyeOff, KeyRound, ShieldCheck } from 'lucide-react';
 import { api, type AuthResponse } from '../lib/api.ts';
 import { BrandMark } from './BrandMark.tsx';
+import { Button } from './ui/button.tsx';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from './ui/dialog.tsx';
 
 export type AuthMode = 'login' | 'register' | 'forgot' | 'admin-setup';
 
@@ -171,28 +178,14 @@ export function AuthModal({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#24332D]/45 backdrop-blur-[2px] p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="auth-modal-title"
-    >
-      <div className="relative w-full max-w-md rounded-2xl bg-white border border-[#DDD5C4] shadow-xl p-6 sm:p-8 max-h-[92vh] overflow-y-auto">
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close authentication modal"
-          className="absolute right-4 top-4 p-2 rounded-lg text-[#52645C] hover:text-[#24332D] hover:bg-[#F4F0E6] transition-colors"
-        >
-          <X className="w-4 h-4" />
-        </button>
-
+    <Dialog open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
+      <DialogContent className="max-w-md p-6 sm:p-8">
         <div className="flex items-center gap-2.5 mb-5">
           <BrandMark className="w-7 h-7" />
           <span className="font-display font-semibold text-lg text-[#24332D]">Scholora</span>
         </div>
 
-        <h2 id="auth-modal-title" className="font-display text-2xl font-semibold text-[#24332D]">
+        <DialogTitle className="text-2xl">
           {mode === 'register'
             ? 'Create student account'
             : mode === 'admin-setup'
@@ -202,8 +195,8 @@ export function AuthModal({
                 : roleTab === 'admin'
                   ? 'Administrator sign in'
                   : 'Welcome back'}
-        </h2>
-        <p className="mt-1 text-sm text-[#52645C]">
+        </DialogTitle>
+        <DialogDescription className="mt-1">
           {mode === 'register'
             ? 'Check eligibility, save scholarships, and manage applications.'
             : mode === 'admin-setup'
@@ -211,7 +204,7 @@ export function AuthModal({
               : mode === 'forgot'
                 ? 'Generate a one-time code to securely update your password.'
                 : 'Sign in with your Scholora email and password.'}
-        </p>
+        </DialogDescription>
 
         {mode !== 'forgot' && (
           <div className="mt-5 grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#F4F0E6] border border-[#E3DCCD]">
@@ -403,11 +396,7 @@ export function AuthModal({
             </div>
           )}
 
-          <button
-            type="submit"
-            disabled={loading}
-            className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#145C45] px-4 py-3 text-sm font-semibold text-white hover:bg-[#0E4332] disabled:opacity-60 transition-colors"
-          >
+          <Button type="submit" disabled={loading} size="lg" className="w-full">
             {mode === 'forgot' && <KeyRound className="w-4 h-4" />}
             {loading
               ? 'Please wait…'
@@ -422,7 +411,7 @@ export function AuthModal({
                     : roleTab === 'admin'
                       ? 'Sign in as admin'
                       : 'Sign in'}
-          </button>
+          </Button>
         </form>
 
         <div className="mt-5 pt-4 border-t border-[#E3DCCD] text-center text-sm text-[#52645C]">
@@ -499,7 +488,7 @@ export function AuthModal({
             </button>
           )}
         </div>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Bell,
   Download,
+  Eye,
   FileText,
   GraduationCap,
   Home,
@@ -10,6 +11,7 @@ import {
   Menu,
   Pencil,
   Plus,
+  ShieldCheck,
   Trash2,
   Users,
   X,
@@ -19,7 +21,9 @@ import type {
   AppNotification,
   ApplicationRecord,
   ApplicationStatus,
+  DocumentVerificationStatus,
   EducationLevel,
+  EmailNotificationRecord,
   ProviderType,
   SafeUser,
   Scholarship,
@@ -27,6 +31,7 @@ import type {
   ScholarshipPortalStatus,
   ScholarshipScope,
   StudentProfile,
+  StudentVaultDocument,
 } from '../lib/types.ts';
 import {
   CATEGORIES,
@@ -41,7 +46,17 @@ import {
   getDisplayDeadline,
 } from '../lib/types.ts';
 import { BrandMark } from './BrandMark.tsx';
+import { EmailDeliveryHistory } from './EmailNotificationsPanel.tsx';
 import { ApplicationStatusText } from './StatusText.tsx';
+import { Button } from './ui/button.tsx';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from './ui/dialog.tsx';
+import { Skeleton } from './ui/skeleton.tsx';
 
 type AdminSection = 'overview' | 'scholarships' | 'applications' | 'students' | 'notifications';
 
@@ -115,9 +130,29 @@ export function AdminDashboard({
   } | null>(null);
   const [scholarships, setScholarships] = useState<Scholarship[]>([]);
   const [students, setStudents] = useState<
-    Array<SafeUser & { profile: StudentProfile | null; applicationCount: number }>
+    Array<
+      SafeUser & {
+        profile: StudentProfile | null;
+        applicationCount: number;
+        vaultDocumentCount?: number;
+      }
+    >
   >([]);
   const [applications, setApplications] = useState<ApplicationRecord[]>([]);
+  const [emailNotifications, setEmailNotifications] = useState<EmailNotificationRecord[]>([]);
+  const [emailProviderStatus, setEmailProviderStatus] = useState<{
+    configured: boolean;
+    provider: 'resend' | 'sendgrid' | 'unconfigured';
+  } | null>(null);
+  // Admin vault document review modal state
+  const [reviewStudent, setReviewStudent] = useState<SafeUser | null>(null);
+  const [reviewDocs, setReviewDocs] = useState<StudentVaultDocument[]>([]);
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const [reviewError, setReviewError] = useState('');
+  const [verifyingDocId, setVerifyingDocId] = useState<string | null>(null);
+  const [adminPreviewUrl, setAdminPreviewUrl] = useState<string | null>(null);
+  const [adminPreviewMime, setAdminPreviewMime] = useState('');
+  const [adminPreviewName, setAdminPreviewName] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [feedback, setFeedback] = useState('');
@@ -143,16 +178,19 @@ export function AdminDashboard({
     setLoading(true);
     setError('');
     try {
-      const [ov, sch, st, apps] = await Promise.all([
+      const [ov, sch, st, apps, emailRes] = await Promise.all([
         api.adminOverview(),
         api.getScholarships(),
         api.adminStudents(),
         api.adminApplications(),
+        api.adminEmailNotifications(),
       ]);
       setOverview(ov);
       setScholarships(sch.scholarships);
       setStudents(st.students);
       setApplications(apps.applications);
+      setEmailNotifications(emailRes.emailNotifications);
+      setEmailProviderStatus(emailRes.providerStatus);
 
       const nMap: Record<string, string> = {};
       const sMap: Record<string, ApplicationStatus> = {};
@@ -355,8 +393,22 @@ export function AdminDashboard({
     setError('');
     setFeedback('');
     try {
-      await api.adminUpdateApplicationStatus(appId, { status, reviewerNotes });
-      setFeedback(`Application updated to "${status}" and student notified.`);
+      const res = await api.adminUpdateApplicationStatus(appId, { status, reviewerNotes });
+      let msg = `Application updated to "${status}" and student notified.`;
+      if (status === 'Approved' || status === 'Rejected') {
+        if (res.emailOutcome === 'sent') {
+          msg = `Application updated to "${status}" — confirmation email sent.`;
+        } else if (res.emailOutcome === 'failed') {
+          msg = `Application updated to "${status}", but email delivery failed. Open Admin Notifications to retry.`;
+        } else if (res.emailOutcome === 'skipped_duplicate') {
+          msg = `Application updated to "${status}" — duplicate email prevented.`;
+        } else if (res.emailOutcome === 'skipped_preference') {
+          msg = `Application updated to "${status}" — email skipped per student preferences.`;
+        } else if (res.emailOutcome === 'skipped_unchanged') {
+          msg = `Application notes saved. Status remained "${status}", so no duplicate email was sent.`;
+        }
+      }
+      setFeedback(msg);
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update application status.');
@@ -930,7 +982,8 @@ export function AdminDashboard({
                             <th className="py-3 px-4">State</th>
                             <th className="py-3 px-4 text-right">Marks</th>
                             <th className="py-3 px-4 text-right">Profile</th>
-                            <th className="py-3 px-5 text-right">Apps</th>
+                            <th className="py-3 px-4 text-right">Apps</th>
+                            <th className="py-3 px-5 text-right">Vault Docs</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-[#ECE6D8]">
@@ -960,8 +1013,42 @@ export function AdminDashboard({
                                 <td className="py-3.5 px-4 text-right font-mono text-xs tabular-nums text-[#145C45]">
                                   {comp.percent}%
                                 </td>
-                                <td className="py-3.5 px-5 text-right font-mono text-xs tabular-nums">
+                                <td className="py-3.5 px-4 text-right font-mono text-xs tabular-nums">
                                   {st.applicationCount}
+                                </td>
+                                <td className="py-3.5 px-5 text-right">
+                                  <Button
+                                    type="button"
+                                    variant="emeraldOutline"
+                                    size="sm"
+                                    onClick={async () => {
+                                      setReviewStudent(st);
+                                      setReviewError('');
+                                      setReviewDocs([]);
+                                      setAdminPreviewUrl((prev) => {
+                                        if (prev) URL.revokeObjectURL(prev);
+                                        return null;
+                                      });
+                                      setReviewLoading(true);
+                                      try {
+                                        const res = await api.adminStudentDocuments(st.id);
+                                        setReviewDocs(res.documents);
+                                      } catch (err) {
+                                        setReviewError(
+                                          err instanceof Error
+                                            ? err.message
+                                            : 'Unable to load student documents.'
+                                        );
+                                      } finally {
+                                        setReviewLoading(false);
+                                      }
+                                    }}
+                                  >
+                                    <ShieldCheck className="w-3.5 h-3.5" />
+                                    <span className="tabular-nums">
+                                      Review ({st.vaultDocumentCount ?? 0})
+                                    </span>
+                                  </Button>
                                 </td>
                               </tr>
                             );
@@ -970,6 +1057,210 @@ export function AdminDashboard({
                       </table>
                     </div>
                   )}
+
+                  {/* Authorized Admin Student Document Verification Dialog */}
+                  <Dialog
+                    open={Boolean(reviewStudent)}
+                    onOpenChange={(open) => {
+                      if (!open) {
+                        if (adminPreviewUrl) URL.revokeObjectURL(adminPreviewUrl);
+                        setAdminPreviewUrl(null);
+                        setReviewStudent(null);
+                      }
+                    }}
+                  >
+                    <DialogContent className="max-w-3xl p-0 max-h-[90vh]">
+                      <DialogHeader className="pr-12">
+                        <DialogTitle>
+                          Document Review — {reviewStudent?.fullName}
+                        </DialogTitle>
+                        <DialogDescription>
+                          Upload status and document verification are managed separately. Changes
+                          notify the student automatically.
+                        </DialogDescription>
+                      </DialogHeader>
+                      <div className="p-6 space-y-5">
+                        {reviewError && (
+                          <div className="rounded-xl bg-[#FDF2F2] border border-[#F1C5C5] px-4 py-3 text-sm text-[#8C2B2B]">
+                            {reviewError}
+                          </div>
+                        )}
+
+                        {adminPreviewUrl && (
+                          <div className="rounded-xl border border-[#DDD5C4] bg-[#FAF8F3] p-4 space-y-3">
+                            <div className="flex items-center justify-between gap-2">
+                              <p className="text-xs font-semibold text-[#24332D] truncate">
+                                Previewing: {adminPreviewName}
+                              </p>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  URL.revokeObjectURL(adminPreviewUrl);
+                                  setAdminPreviewUrl(null);
+                                }}
+                                className="text-xs font-semibold text-[#145C45] hover:underline"
+                              >
+                                Close preview
+                              </button>
+                            </div>
+                            {adminPreviewMime === 'application/pdf' ? (
+                              <iframe
+                                src={adminPreviewUrl}
+                                title={adminPreviewName}
+                                className="w-full h-80 rounded-lg border border-[#DDD5C4] bg-white"
+                              />
+                            ) : (
+                              <img
+                                src={adminPreviewUrl}
+                                alt={adminPreviewName}
+                                className="max-h-80 mx-auto rounded-lg border border-[#DDD5C4] bg-white object-contain"
+                              />
+                            )}
+                          </div>
+                        )}
+
+                        {reviewLoading ? (
+                          <div className="space-y-3">
+                            <Skeleton className="h-20 w-full rounded-xl" />
+                            <Skeleton className="h-20 w-full rounded-xl" />
+                          </div>
+                        ) : reviewDocs.length === 0 ? (
+                          <p className="text-sm text-[#52645C] text-center py-6">
+                            This student has not uploaded any vault documents yet.
+                          </p>
+                        ) : (
+                          <div className="space-y-3">
+                            {reviewDocs.map((doc) => (
+                              <div
+                                key={doc.id}
+                                className="rounded-xl border border-[#E3DCCD] bg-white p-4 space-y-3"
+                              >
+                                <div className="flex flex-wrap items-start justify-between gap-3">
+                                  <div className="min-w-0">
+                                    <p className="font-display text-sm font-semibold text-[#24332D]">
+                                      {doc.documentType}
+                                    </p>
+                                    <p className="text-xs text-[#52645C] truncate max-w-sm">
+                                      {doc.originalName} · Uploaded {formatDate(doc.updatedAt)}
+                                    </p>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <Button
+                                      type="button"
+                                      variant="outline"
+                                      size="sm"
+                                      onClick={async () => {
+                                        try {
+                                          if (adminPreviewUrl) URL.revokeObjectURL(adminPreviewUrl);
+                                          const res = await api.fetchVaultPreviewBlobUrl(doc.id);
+                                          setAdminPreviewUrl(res.url);
+                                          setAdminPreviewMime(res.mimeType || doc.mimeType);
+                                          setAdminPreviewName(doc.originalName);
+                                        } catch (err) {
+                                          setReviewError(
+                                            err instanceof Error
+                                              ? err.message
+                                              : 'Preview failed.'
+                                          );
+                                        }
+                                      }}
+                                    >
+                                      <Eye className="w-3.5 h-3.5" />
+                                      <span>Preview</span>
+                                    </Button>
+                                    <Button
+                                      type="button"
+                                      variant="outline"
+                                      size="sm"
+                                      onClick={async () => {
+                                        try {
+                                          await api.downloadVaultDocument(doc.id, doc.originalName);
+                                        } catch (err) {
+                                          setReviewError(
+                                            err instanceof Error
+                                              ? err.message
+                                              : 'Download failed.'
+                                          );
+                                        }
+                                      }}
+                                    >
+                                      <Download className="w-3.5 h-3.5" />
+                                      <span>Download</span>
+                                    </Button>
+                                  </div>
+                                </div>
+                                <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#ECE6D8]">
+                                  <span className="text-xs text-[#52645C]">
+                                    Verification:{' '}
+                                    <strong
+                                      className={
+                                        doc.verificationStatus === 'Verified'
+                                          ? 'text-[#145C45]'
+                                          : doc.verificationStatus === 'Rejected'
+                                            ? 'text-[#8C3B32]'
+                                            : 'text-[#8A691E]'
+                                      }
+                                    >
+                                      {doc.verificationStatus}
+                                    </strong>
+                                  </span>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {(
+                                      [
+                                        'Pending Verification',
+                                        'Verified',
+                                        'Rejected',
+                                      ] as DocumentVerificationStatus[]
+                                    ).map((status) => (
+                                      <Button
+                                        key={status}
+                                        type="button"
+                                        size="sm"
+                                        variant={
+                                          doc.verificationStatus === status
+                                            ? status === 'Rejected'
+                                              ? 'destructive'
+                                              : 'default'
+                                            : 'outline'
+                                        }
+                                        disabled={verifyingDocId === doc.id}
+                                        onClick={async () => {
+                                          setVerifyingDocId(doc.id);
+                                          setReviewError('');
+                                          try {
+                                            const res = await api.adminVerifyStudentDocument(
+                                              doc.id,
+                                              { verificationStatus: status, reviewerNotes: '' }
+                                            );
+                                            setReviewDocs((prev) =>
+                                              prev.map((d) =>
+                                                d.id === doc.id ? res.document : d
+                                              )
+                                            );
+                                          } catch (err) {
+                                            setReviewError(
+                                              err instanceof Error
+                                                ? err.message
+                                                : 'Unable to update verification.'
+                                            );
+                                          } finally {
+                                            setVerifyingDocId(null);
+                                          }
+                                        }}
+                                        className="h-7 px-2.5 text-[11px]"
+                                      >
+                                        {status === 'Pending Verification' ? 'Pending' : status}
+                                      </Button>
+                                    ))}
+                                  </div>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </DialogContent>
+                  </Dialog>
                 </div>
               )}
 
@@ -1025,6 +1316,18 @@ export function AdminDashboard({
                       ))}
                     </div>
                   )}
+                  <EmailDeliveryHistory
+                    title="Automated Email Delivery Log"
+                    subtitle="Delivery history for Approved and Rejected status emails across all student accounts."
+                    records={emailNotifications}
+                    loading={loading}
+                    providerStatus={emailProviderStatus}
+                    showRecipient={true}
+                    onRetry={async (id) => {
+                      await api.adminRetryEmailNotification(id);
+                      await loadAll();
+                    }}
+                  />
                 </div>
               )}
             </>

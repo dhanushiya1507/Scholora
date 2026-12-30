@@ -22,6 +22,12 @@ import {
   isValidHttpUrl,
 } from '../lib/types.ts';
 import { EligibilityStatusText, ScholarshipStatusText } from './StatusText.tsx';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from './ui/dialog.tsx';
 
 interface DetailsModalProps {
   scholarship: Scholarship | null;
@@ -52,13 +58,8 @@ export function ScholarshipDetailsModal({
   const sourceLinkValid = Boolean(scholarship.sourceUrl && isValidHttpUrl(scholarship.sourceUrl));
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#24332D]/45 backdrop-blur-[2px] p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="scholarship-detail-title"
-    >
-      <div className="relative w-full max-w-2xl rounded-2xl bg-white border border-[#DDD5C4] shadow-xl max-h-[90vh] overflow-y-auto">
+    <Dialog open={Boolean(scholarship)} onOpenChange={(next) => { if (!next) onClose(); }}>
+      <DialogContent hideClose className="max-w-2xl p-0 max-h-[90vh]">
         <div className="sticky top-0 z-10 flex items-start justify-between gap-4 bg-white/95 backdrop-blur-sm border-b border-[#E3DCCD] px-6 py-5">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2 text-xs text-[#52645C] mb-1.5">
@@ -81,13 +82,8 @@ export function ScholarshipDetailsModal({
               <span aria-hidden="true">·</span>
               <ScholarshipStatusText status={scholarship.applicationStatus} />
             </div>
-            <h2
-              id="scholarship-detail-title"
-              className="font-display text-xl sm:text-2xl font-semibold text-[#24332D]"
-            >
-              {scholarship.title}
-            </h2>
-            <p className="text-sm text-[#52645C] mt-0.5">{scholarship.provider}</p>
+            <DialogTitle className="text-xl sm:text-2xl">{scholarship.title}</DialogTitle>
+            <DialogDescription className="mt-0.5">{scholarship.provider}</DialogDescription>
           </div>
           <button
             type="button"
@@ -316,13 +312,13 @@ export function ScholarshipDetailsModal({
               rel="noopener noreferrer"
               className="inline-flex items-center gap-2 rounded-xl bg-[#145C45] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#0E4332] transition-colors whitespace-nowrap"
             >
-              <span>Official Portal</span>
+              <span>Apply Now</span>
               <ExternalLink className="w-4 h-4" />
             </a>
           )}
         </div>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -424,22 +420,12 @@ export function ApplicationModal({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#24332D]/45 backdrop-blur-[2px] p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="apply-modal-title"
-    >
-      <div className="relative w-full max-w-xl rounded-2xl bg-white border border-[#DDD5C4] shadow-xl max-h-[92vh] overflow-y-auto">
+    <Dialog open={Boolean(scholarship)} onOpenChange={(next) => { if (!next) onClose(); }}>
+      <DialogContent hideClose className="max-w-xl p-0 max-h-[92vh]">
         <div className="sticky top-0 z-10 flex items-start justify-between gap-4 bg-white border-b border-[#E3DCCD] px-6 py-4">
           <div>
-            <p className="text-xs text-[#52645C]">Track Application & Documents</p>
-            <h2
-              id="apply-modal-title"
-              className="font-display text-lg font-semibold text-[#24332D] mt-0.5"
-            >
-              {scholarship.title}
-            </h2>
+            <DialogDescription className="text-xs">Track Application & Documents</DialogDescription>
+            <DialogTitle className="text-lg mt-0.5">{scholarship.title}</DialogTitle>
           </div>
           <button
             type="button"
@@ -600,7 +586,7 @@ export function ApplicationModal({
             </button>
           </div>
         </form>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }

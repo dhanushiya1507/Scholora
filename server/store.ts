@@ -4,9 +4,12 @@ import type {
   AppNotification,
   ApplicationRecord,
   DocumentRecord,
+  EmailNotificationRecord,
+  EmailPreferences,
   SavedScholarship,
   Scholarship,
   StudentProfile,
+  StudentVaultDocument,
   UserRole,
 } from '../src/lib/types.ts';
 import { VERIFIED_SCHOLARSHIPS } from './seedData.ts';
@@ -22,6 +25,10 @@ export interface StoredUser {
 }
 
 export interface StoredDocument extends DocumentRecord {
+  storedName: string;
+}
+
+export interface StoredVaultDocument extends StudentVaultDocument {
   storedName: string;
 }
 
@@ -42,16 +49,33 @@ export interface ContactMessage {
   createdAt: string;
 }
 
+export interface StudentDocumentChecklist {
+  userId: string;
+  readyKeys: string[];
+  updatedAt: string;
+}
+
+export interface ComparisonList {
+  userId: string;
+  scholarshipIds: string[];
+  updatedAt: string;
+}
+
 export interface ScholoraDatabase {
   users: StoredUser[];
   studentProfiles: StudentProfile[];
   scholarships: Scholarship[];
   applications: ApplicationRecord[];
   documents: StoredDocument[];
+  studentDocuments: StoredVaultDocument[];
   savedScholarships: SavedScholarship[];
   notifications: AppNotification[];
   passwordResets: PasswordResetRecord[];
   contactMessages: ContactMessage[];
+  documentChecklists: StudentDocumentChecklist[];
+  comparisonLists: ComparisonList[];
+  emailNotifications: EmailNotificationRecord[];
+  emailPreferences: EmailPreferences[];
 }
 
 export const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -70,10 +94,15 @@ function defaultDatabase(): ScholoraDatabase {
     scholarships: structuredClone(VERIFIED_SCHOLARSHIPS),
     applications: [],
     documents: [],
+    studentDocuments: [],
     savedScholarships: [],
     notifications: [],
     passwordResets: [],
     contactMessages: [],
+    documentChecklists: [],
+    comparisonLists: [],
+    emailNotifications: [],
+    emailPreferences: [],
   };
 }
 
@@ -154,12 +183,23 @@ export function readDb(): ScholoraDatabase {
       scholarships,
       applications: Array.isArray(parsed.applications) ? parsed.applications : [],
       documents: Array.isArray(parsed.documents) ? parsed.documents : [],
+      studentDocuments: Array.isArray(parsed.studentDocuments)
+        ? parsed.studentDocuments
+        : [],
       savedScholarships: Array.isArray(parsed.savedScholarships)
         ? parsed.savedScholarships
         : [],
       notifications: Array.isArray(parsed.notifications) ? parsed.notifications : [],
       passwordResets: Array.isArray(parsed.passwordResets) ? parsed.passwordResets : [],
       contactMessages: Array.isArray(parsed.contactMessages) ? parsed.contactMessages : [],
+      documentChecklists: Array.isArray(parsed.documentChecklists)
+        ? parsed.documentChecklists
+        : [],
+      comparisonLists: Array.isArray(parsed.comparisonLists) ? parsed.comparisonLists : [],
+      emailNotifications: Array.isArray(parsed.emailNotifications)
+        ? parsed.emailNotifications
+        : [],
+      emailPreferences: Array.isArray(parsed.emailPreferences) ? parsed.emailPreferences : [],
     };
 
     if (changed) {
@@ -212,5 +252,22 @@ export function toPublicDocument(doc: StoredDocument): DocumentRecord {
     mimeType: doc.mimeType,
     sizeBytes: doc.sizeBytes,
     uploadedAt: doc.uploadedAt,
+  };
+}
+
+export function toPublicVaultDocument(doc: StoredVaultDocument): StudentVaultDocument {
+  return {
+    id: doc.id,
+    ownerId: doc.ownerId,
+    documentType: doc.documentType,
+    canonicalKey: doc.canonicalKey,
+    originalName: doc.originalName,
+    mimeType: doc.mimeType,
+    sizeBytes: doc.sizeBytes,
+    uploadStatus: doc.uploadStatus,
+    verificationStatus: doc.verificationStatus,
+    reviewerNotes: doc.reviewerNotes || '',
+    uploadedAt: doc.uploadedAt,
+    updatedAt: doc.updatedAt,
   };
 }

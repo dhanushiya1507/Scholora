@@ -10,7 +10,8 @@ export type EducationLevel =
   | 'Doctoral';
 export type InstitutionType = 'Government' | 'Private' | 'Aided' | 'Autonomous';
 export type ApplicationStatus = 'Submitted' | 'Under Review' | 'Approved' | 'Rejected';
-export type EligibilityStatus = 'Eligible' | 'Potentially Eligible' | 'Not Eligible';
+export type EligibilityStatus = 'Eligible' | 'Needs Verification' | 'Not Eligible';
+export type CriterionStatus = 'satisfied' | 'failed' | 'missing' | 'needs_check';
 export type ScholarshipPortalStatus = 'Open' | 'Upcoming' | 'Closed';
 export type ScholarshipCategoryTag =
   | 'National Scholarship Portal (NSP)'
@@ -89,6 +90,44 @@ export interface Scholarship {
   updatedAt: string;
 }
 
+export type DocumentVerificationStatus = 'Pending Verification' | 'Verified' | 'Rejected';
+
+export type VaultDocumentType =
+  | 'Aadhaar Card'
+  | 'Income Certificate'
+  | 'Community Certificate'
+  | '10th Marksheet'
+  | '12th Marksheet'
+  | 'College ID'
+  | 'Bonafide Certificate'
+  | 'Bank Passbook';
+
+export interface StudentVaultDocument {
+  id: string;
+  ownerId: string;
+  documentType: VaultDocumentType;
+  canonicalKey: string;
+  originalName: string;
+  mimeType: string;
+  sizeBytes: number;
+  uploadStatus: 'Uploaded';
+  verificationStatus: DocumentVerificationStatus;
+  reviewerNotes: string;
+  uploadedAt: string;
+  updatedAt: string;
+}
+
+export const VAULT_DOCUMENT_TYPES: VaultDocumentType[] = [
+  'Aadhaar Card',
+  'Income Certificate',
+  'Community Certificate',
+  '10th Marksheet',
+  '12th Marksheet',
+  'College ID',
+  'Bonafide Certificate',
+  'Bank Passbook',
+];
+
 export interface DocumentRecord {
   id: string;
   applicationId: string;
@@ -134,13 +173,100 @@ export interface AppNotification {
   createdAt: string;
 }
 
+export type EmailDeliveryStatus = 'Sent' | 'Failed' | 'Skipped';
+export type EmailTriggerSource = 'admin_authorized' | 'student_official_portal';
+
+export interface EmailNotificationRecord {
+  id: string;
+  userId: string;
+  applicationId: string;
+  scholarshipId: string;
+  scholarshipName: string;
+  recipientEmail: string;
+  studentName: string;
+  decisionStatus: 'Approved' | 'Rejected';
+  triggerSource: EmailTriggerSource;
+  provider: 'resend' | 'sendgrid' | 'unconfigured';
+  providerMessageId: string | null;
+  deliveryStatus: EmailDeliveryStatus;
+  errorMessage: string;
+  retryCount: number;
+  sentAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EmailPreferences {
+  userId: string;
+  statusDecisionEmails: boolean;
+  deadlineReminders: boolean;
+  newScholarshipAlerts: boolean;
+  updatedAt: string;
+}
+
+export interface CriterionCheck {
+  key: string;
+  label: string;
+  status: CriterionStatus;
+  requirement: string;
+  studentValue: string;
+  explanation: string;
+}
+
 export interface EligibilityResult {
   status: EligibilityStatus;
+  matchScore: number;
   matchedReasons: string[];
   unmetReasons: string[];
   missingProfileFields: string[];
+  verificationNotes: string[];
+  criteriaChecks: CriterionCheck[];
   sortWeight: number;
   disclaimer: string;
+}
+
+export interface AlternativeRecommendation {
+  scholarship: Scholarship;
+  eligibility: EligibilityResult;
+  reason: string;
+}
+
+export interface DocumentReadinessItem {
+  requiredName: string;
+  canonicalKey: string;
+  available: boolean;
+  source: 'checklist' | 'uploaded' | 'missing';
+  matchedLabel?: string;
+  verificationStatus?: DocumentVerificationStatus;
+}
+
+export interface ScholarshipDocumentReadiness {
+  items: DocumentReadinessItem[];
+  availableCount: number;
+  uploadedCount: number;
+  verifiedCount: number;
+  totalCount: number;
+  percent: number;
+}
+
+export interface StudentMatchEntry {
+  scholarship: Scholarship;
+  eligibility: EligibilityResult;
+  documentReadiness: ScholarshipDocumentReadiness;
+  alternatives: AlternativeRecommendation[];
+}
+
+export interface DeadlineBuckets {
+  upcoming: Array<{ scholarship: Scholarship; daysLeft: number; isSaved: boolean; hasApplied: boolean }>;
+  unannounced: Array<{ scholarship: Scholarship; isSaved: boolean; hasApplied: boolean }>;
+  expired: Array<{ scholarship: Scholarship; daysAgo: number | null; isSaved: boolean; hasApplied: boolean }>;
+  savedReminders: Array<{
+    scholarship: Scholarship;
+    daysLeft: number | null;
+    urgency: 'urgent' | 'upcoming' | 'check_portal' | 'closed';
+    message: string;
+    hasApplied: boolean;
+  }>;
 }
 
 export const SCHOLARSHIP_TYPES: ScholarshipCategoryTag[] = [

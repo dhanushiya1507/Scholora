@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { MotionConfig } from 'framer-motion';
 import { AuthModal } from './components/AuthModal.tsx';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
 import { LandingPage, type PublicPage } from './components/LandingPage.tsx';
@@ -166,7 +167,7 @@ export default function App() {
   const appliedIds = new Set(applications.map((a) => a.scholarshipId));
 
   return (
-    <>
+    <MotionConfig reducedMotion="user">
       {view === 'dashboard' && user?.role === 'student' ? (
         <StudentDashboard
           user={user}
@@ -189,6 +190,10 @@ export default function App() {
           onApply={handleApply}
           onMarkRead={handleMarkRead}
           onMarkAllRead={handleMarkAllRead}
+          onApplicationsChanged={async () => {
+            if (user) await loadUserCollections(user);
+            setRefreshKey((k) => k + 1);
+          }}
           onGoHome={() => {
             setPublicPage('home');
             setView('public');
@@ -269,6 +274,6 @@ export default function App() {
           {toast.text}
         </div>
       )}
-    </>
+    </MotionConfig>
   );
 }

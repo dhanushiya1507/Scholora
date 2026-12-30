@@ -11,6 +11,25 @@
   --color-ink-text: #24332D;
   --color-ink-muted: #52645C;
 
+  /* Shadcn semantic color tokens aligned with Emerald Green + Cream */
+  --color-background: #F4F0E6;
+  --color-foreground: #24332D;
+  --color-card: #FFFFFF;
+  --color-card-foreground: #24332D;
+  --color-primary: #145C45;
+  --color-primary-foreground: #FFFFFF;
+  --color-secondary: #ECE6D8;
+  --color-secondary-foreground: #24332D;
+  --color-muted: #FAF8F3;
+  --color-muted-foreground: #52645C;
+  --color-accent: #EDF5F1;
+  --color-accent-foreground: #145C45;
+  --color-destructive: #8C3B32;
+  --color-destructive-foreground: #FFFFFF;
+  --color-border: #E3DCCD;
+  --color-input: #DDD5C4;
+  --color-ring: #145C45;
+
   --font-display: "Poppins", system-ui, -apple-system, sans-serif;
   --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
@@ -53,6 +72,29 @@
   background-color: #FFFFFF;
   border: 1px solid #E3DCCD;
   box-shadow: 0 1px 2px rgba(20, 92, 69, 0.04), 0 8px 24px -12px rgba(20, 92, 69, 0.08);
+}
+
+.bg-dot-emerald {
+  background-image: radial-gradient(rgba(20, 92, 69, 0.14) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+@keyframes accordion-down {
+  from { height: 0; }
+  to { height: var(--radix-accordion-content-height); }
+}
+
+@keyframes accordion-up {
+  from { height: var(--radix-accordion-content-height); }
+  to { height: 0; }
+}
+
+.animate-accordion-down {
+  animation: accordion-down 0.22s ease-out;
+}
+
+.animate-accordion-up {
+  animation: accordion-up 0.2s ease-out;
 }
 
 .text-balance {
